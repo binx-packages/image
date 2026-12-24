@@ -190,10 +190,13 @@ Milliseconds per call, lower is better: `binx bench` against Go 1.25 with `golan
 | `info` of a JPEG | 0.03 | 0.03 | 0.04 |
 | resize to 200 x 143, Catmull-Rom | 4.5 | 3.1 | 6.4 |
 | resize to 200 x 143, bilinear | 3.4 | 2.3 | 4.1 |
-| write PNG (a drawing) | 17 | 12 | 15 |
+| write PNG (a drawing) | 13 | 8.8 | 13 |
+| write PNG (a photo, level 1) | 161 | 81 | 273 |
+| write PNG (a photo, level 6) | 351 | 273 | 823 |
+| write PNG (a photo, level 9) | 355 | 275 | 1002 |
 | write JPEG | 8.2 | 6.1 | 6.9 |
 
-Writing a photo as PNG is the slow spot: 2000 x 1500 pixels take 2.5 s at level 6 against Go's 1.0 s (0.39 against 0.35 at the fastest level), nearly all of it in the BinX runtime's deflate. The C libraries, which use the processor's vector instructions, read a JPEG or a lossy WebP three to four times as fast as either.
+The photo is 2000 x 1500 pixels. As PNG it takes 3.1 MB at every level here, and 4.0, 3.6 and 3.6 MB with Go. The C libraries, which use the processor's vector instructions, read a JPEG or a lossy WebP three to four times as fast as either.
 
 A photo of 4000 x 3000 takes 123 MB at its peak to read as JPEG, 174 MB progressive, about 100 MB as lossy WebP and 251 MB as lossless.
 
