@@ -1,0 +1,1305 @@
+/*
+  png: the PNG part of `image` (W3C PNG specification, third edition).
+
+  Reading: every colour type and bit depth, Adam7 interlacing, tRNS
+  transparency; each chunk's CRC-32 and the zlib stream's Adler-32 are
+  checked. Gamma and colour profiles are left alone, as most libraries do.
+
+  Writing: the smallest colour type that holds the image exactly (grey,
+  palette, RGB, with or without alpha), each row with the filter that
+  looks easiest to compress.
+
+  How reading stays fast without a mutable byte buffer: the data is
+  inflated into a ring of numbers, and each row is taken out of it, put
+  back together and turned into pixels as soon as it is whole. So the
+  only big thing in memory is the image itself.
+*/
+
+import gzip
+import image
+
+// ================================================================ chunks
+
+let IHDR = 0x49484452
+let PLTE = 0x504C5445
+let TRNS = 0x74524E53
+let IDAT = 0x49444154
+let IEND = 0x49454E44
+
+type Header {
+  width: Int
+  height: Int
+  depth: Int
+
+  // 0 grey, 2 RGB, 3 palette, 4 grey and alpha, 6 RGB and alpha.
+  color: Int
+  interlaced: Bool
+}
+
+fn is_png(b: Bytes) -> Bool {
+  b.len() >= 8 and b.uint32_be(0) == 0x89504E47 and b.uint32_be(4) == 0x0D0A1A0A
+}
+
+// The size and kind, from the first chunk alone.
+fn header(b: Bytes) -> Header! {
+  if not is_png(b) {
+    return Invalid("png: not a PNG file")
+  }
+  if b.len() < 33 {
+    return Invalid("png: the file is cut short in its header")
+  }
+  if b.uint32_be(8) != 13 or b.uint32_be(12) != IHDR {
+    return Invalid("png: the first chunk isn't IHDR")
+  }
+  if crc32(crc_table(), b, 12, 29) != b.uint32_be(29) {
+    return Invalid("png: the header's checksum doesn't match: the file is damaged")
+  }
+
+  let width = b.uint32_be(16)
+  let height = b.uint32_be(20)
+  let depth = b.byte(24)
+  let color = b.byte(25)
+  if width == 0 or height == 0 or width > 0x7FFFFFFF or height > 0x7FFFFFFF {
+    return Invalid("png: a size of {width} x {height} isn't valid")
+  }
+
+  let fits = match color {
+    0 -> depth == 1 or depth == 2 or depth == 4 or depth == 8 or depth == 16
+    3 -> depth == 1 or depth == 2 or depth == 4 or depth == 8
+    2 -> depth == 8 or depth == 16
+    4 -> depth == 8 or depth == 16
+    6 -> depth == 8 or depth == 16
+    _ -> false
+  }
+  if not fits {
+    return Invalid("png: colour type {color} with {depth} bits doesn't exist")
+  }
+  if b.byte(26) != 0 {
+    return Invalid("png: unknown compression method {b.byte(26)}")
+  }
+  if b.byte(27) != 0 {
+    return Invalid("png: unknown filter method {b.byte(27)}")
+  }
+  if b.byte(28) > 1 {
+    return Invalid("png: unknown interlace method {b.byte(28)}")
+  }
+  Header(width, height, depth, color, b.byte(28) == 1)
+}
+
+// The whole image. The caller has checked the size against the limits.
+fn decode(b: Bytes, deep: Bool) -> image.Image! {
+  let h = header(b)
+  let crcs = crc_table()
+
+  // Palette entries as pixels; past its end they are opaque black.
+  var palette = List.filled(256, 0xFF)
+  var entries = 0
+
+  // The one transparent colour of a grey or RGB image (its samples).
+  var clear = [-1, -1, -1]
+  var seen_clear = false
+  var parts: List[Bytes] = []
+  var after = false
+  var ended = false
+  var p = 33
+
+  while not ended {
+    if p + 12 > b.len() {
+      return Invalid("png: the file is cut short")
+    }
+    let len = b.uint32_be(p)
+    let kind = b.uint32_be(p + 4)
+    let at = p + 8
+    if at + len + 4 > b.len() {
+      return Invalid("png: the file is cut short in a chunk")
+    }
+    if crc32(crcs, b, p + 4, at + len) != b.uint32_be(at + len) {
+      return Invalid("png: a chunk's checksum doesn't match: the file is damaged")
+    }
+    p = at + len + 4
+    if kind != IDAT and parts.len() > 0 {
+      after = true
+    }
+
+    if kind == IDAT {
+      if after {
+        return Invalid("png: the pixel data is in two places")
+      }
+      if h.color == 3 and entries == 0 {
+        return Invalid("png: the palette is missing")
+      }
+      parts.push(b.slice(at, at + len))
+    } else if kind == IEND {
+      if len != 0 {
+        return Invalid("png: the end chunk isn't empty")
+      }
+      ended = true
+    } else if kind == PLTE {
+      if entries > 0 or seen_clear or parts.len() > 0 {
+        return Invalid("png: the palette is in the wrong place")
+      }
+      if h.color == 0 or h.color == 4 {
+        return Invalid("png: a grey image has a palette")
+      }
+      entries = len / 3
+      if len % 3 != 0 or entries == 0 or entries > 256 or (h.color == 3 and entries > 1 << h.depth) {
+        return Invalid("png: a palette of {len} bytes isn't valid")
+      }
+      for i in 0..entries {
+        palette[i] = (b.byte(at + 3 * i) << 24) | (b.uint16_be(at + 3 * i + 1) << 8) | 0xFF
+      }
+    } else if kind == TRNS {
+      if seen_clear or parts.len() > 0 {
+        return Invalid("png: the transparency is in the wrong place")
+      }
+      seen_clear = true
+      let right = match h.color {
+        0 -> len == 2
+        2 -> len == 6
+        3 -> len <= entries
+        _ -> false
+      }
+      if not right {
+        return Invalid("png: the transparency chunk isn't valid for this image")
+      }
+      if h.color == 3 {
+        for i in 0..len {
+          palette[i] = (palette[i] & 0xFFFFFF00) | b.byte(at + i)
+        }
+      } else {
+        for i in 0..len / 2 {
+          clear[i] = b.uint16_be(at + 2 * i)
+        }
+      }
+    } else if kind == IHDR {
+      return Invalid("png: there are two headers")
+    } else if kind & 0x20000000 == 0 {
+      return Invalid("png: the file needs a chunk this reader doesn't know")
+    }
+  }
+
+  if parts.len() == 0 {
+    return Invalid("png: there is no pixel data")
+  }
+  let deep_out = deep and h.depth == 16
+  let px = unpack(h, join(parts), palette, clear, deep_out)
+  image.Image(width: h.width, height: h.height, pixels: px, depth: deep_out ? 16 : 8)
+}
+
+// Many pieces into one, joined two by two.
+fn join(given: List[Bytes]) -> Bytes {
+  var parts = given
+  while parts.len() > 1 {
+    var next: List[Bytes] = []
+    var i = 0
+    while i + 1 < parts.len() {
+      next.push(parts[i] + parts[i + 1])
+      i += 2
+    }
+    if i < parts.len() {
+      next.push(parts[i])
+    }
+    parts = next
+  }
+  parts.len() == 1 ? parts[0] : "".to_bytes()
+}
+
+// ================================================================ CRC-32
+
+// Tables to take eight bytes per step.
+fn crc_table() -> List[Int] {
+  var t = List.filled(2048, 0)
+  for n in 0..256 {
+    var c = n
+    for _k in 0..8 {
+      c = c & 1 == 1 ? 0xEDB88320 ^ (c >> 1) : c >> 1
+    }
+    t[n] = c
+  }
+  for n in 0..256 {
+    var c = t[n]
+    for k in 1..8 {
+      c = t[c & 255] ^ (c >> 8)
+      t[k * 256 + n] = c
+    }
+  }
+  t
+}
+
+// The CRC-32 of the bytes from `from` up to `to`.
+fn crc32(t: List[Int], b: Bytes, from: Int, to: Int) -> Int {
+  var c = 0xFFFFFFFF
+  var i = from
+  while i + 8 <= to {
+    c = c ^ b.uint32_le(i)
+    let d = b.uint32_le(i + 4)
+    c = (t[1792 + (c & 255)] ^ t[1536 + ((c >> 8) & 255)] ^ t[1280 + ((c >> 16) & 255)] ^ t[1024 + ((c >> 24) & 255)]
+      ^ t[768 + (d & 255)] ^ t[512 + ((d >> 8) & 255)] ^ t[256 + ((d >> 16) & 255)] ^ t[(d >> 24) & 255])
+    i += 8
+  }
+  while i < to {
+    c = t[(c ^ b.byte(i)) & 255] ^ (c >> 8)
+    i++
+  }
+  c ^ 0xFFFFFFFF
+}
+
+// ================================================================ the codes of deflate (RFC 1951)
+
+/*
+  A decoding table: the next 10 bits index it, and codes longer than that
+  lead to a second part of it. An entry holds
+
+    bits 0-7    how many bits the code takes
+    bits 8-15   how many extra bits follow it (or the second part's width)
+    bits 16-23  what it is (below)
+    bits 24-    the literal, the base length or distance, or where the
+                second part starts
+
+  The item after the last is 0, or 1 when the lengths make no valid code.
+*/
+let K_LITERAL = 0
+let K_COPY = 1
+let K_END = 2
+let K_LONG = 3
+let K_BAD = 4
+
+let CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+private fn code_table(lens: List[Int], from: Int, n: Int, distances: Bool) -> List[Int] {
+  let len_base = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+  var count = List.filled(16, 0)
+  var next = List.filled(16, 0)
+  var t = List.filled(1024, K_BAD << 16)
+  var max = 0
+  for i in 0..n {
+    count[lens[from + i]] += 1
+    if lens[from + i] > max {
+      max = lens[from + i]
+    }
+  }
+  count[0] = 0
+
+  // The codes must fill the space exactly; one code alone may not.
+  var code = 0
+  for l in 1..16 {
+    code = (code + count[l - 1]) << 1
+    next[l] = code
+    if code + count[l] > 1 << l {
+      t.push(1)
+      return t
+    }
+  }
+  if max > 0 and next[max] + count[max] != 1 << max and not (max == 1 and count[1] == 1) {
+    t.push(1)
+    return t
+  }
+
+  let sub = max > 10 ? max - 10 : 0
+  for s in 0..n {
+    let l = lens[from + s]
+    if l > 0 {
+      // Deflate sends codes from their first bit: turn them around.
+      var c = next[l]
+      next[l] += 1
+      var rev = 0
+      for _k in 0..l {
+        rev = (rev << 1) | (c & 1)
+        c = c >> 1
+      }
+
+      var e = K_BAD << 16
+      if distances {
+        if s < 4 {
+          e = ((s + 1) << 24) | (K_COPY << 16) | l
+        } else if s < 30 {
+          let x = (s >> 1) - 1
+          e = ((((2 + (s & 1)) << x) + 1) << 24) | (K_COPY << 16) | (x << 8) | l
+        }
+      } else if s < 256 {
+        e = (s << 24) | (K_LITERAL << 16) | l
+      } else if s == 256 {
+        e = (K_END << 16) | l
+      } else if s < 286 {
+        let x = s < 265 or s == 285 ? 0 : (s - 261) >> 2
+        e = (len_base[s - 257] << 24) | (K_COPY << 16) | (x << 8) | l
+      }
+
+      if l <= 10 {
+        var j = rev
+        while j < 1024 {
+          t[j] = e
+          j += 1 << l
+        }
+      } else {
+        let first = rev & 1023
+        if (t[first] >> 16) & 255 != K_LONG {
+          t[first] = (t.len() << 24) | (K_LONG << 16) | (sub << 8)
+          for _k in 0..1 << sub {
+            t.push(K_BAD << 16)
+          }
+        }
+        let start = t[first] >> 24
+        var j = rev >> 10
+        while j < 1 << sub {
+          t[start + j] = e
+          j += 1 << (l - 10)
+        }
+      }
+    }
+  }
+  t.push(0)
+  t
+}
+
+// The code lengths of deflate's fixed codes: 288 literals, 32 distances.
+private fn fixed_lengths() -> List[Int] {
+  var l = List.filled(320, 8)
+  for i in 144..256 {
+    l[i] = 9
+  }
+  for i in 256..280 {
+    l[i] = 7
+  }
+  for i in 288..320 {
+    l[i] = 5
+  }
+  l
+}
+
+/*
+  Reads the code lengths at the start of a dynamic block, from bit `from`.
+  Gives 320 lengths (288 literals, 32 distances), then the bit after them,
+  or -1 when they aren't valid.
+*/
+private fn read_lengths(z: Bytes, from: Int, end: Int) -> List[Int] {
+  let order = CL_ORDER
+  var out = List.filled(321, 0)
+  out[320] = -1
+  var lens = List.filled(320, 0)
+  var short = List.filled(19, 0)
+  var bp = from
+  let v = z.int64_le(bp >> 3) >> (bp & 7)
+  let nlit = 257 + (v & 31)
+  let ndist = 1 + ((v >> 5) & 31)
+  let ncl = 4 + ((v >> 10) & 15)
+  bp += 14
+  if nlit > 286 or ndist > 30 {
+    return out
+  }
+  for i in 0..ncl {
+    short[order[i]] = (z.uint16_le(bp >> 3) >> (bp & 7)) & 7
+    bp += 3
+    if bp > end {
+      return out
+    }
+  }
+
+  // The table's entry for symbol s is a literal's (s << 24).
+  let t = code_table(short, 0, 19, false)
+  if t[t.len() - 1] != 0 {
+    return out
+  }
+  var i = 0
+  while i < nlit + ndist {
+    if bp > end {
+      return out
+    }
+    let x = z.uint32_le(bp >> 3) >> (bp & 7)
+    let e = t[x & 1023]
+    let sym = e >> 24
+    if (e >> 16) & 255 == K_BAD {
+      return out
+    }
+    bp += e & 255
+    if sym < 16 {
+      lens[i] = sym
+      i++
+    } else {
+      let y = x >> (e & 255)
+      var value = 0
+      var times = 3 + (y & 3)
+      var bits = 2
+      if sym == 16 {
+        if i == 0 {
+          return out
+        }
+        value = lens[i - 1]
+      } else if sym == 17 {
+        times = 3 + (y & 7)
+        bits = 3
+      } else {
+        times = 11 + (y & 127)
+        bits = 7
+      }
+      bp += bits
+      if i + times > nlit + ndist {
+        return out
+      }
+      for _k in 0..times {
+        lens[i] = value
+        i++
+      }
+    }
+  }
+  for k in 0..nlit {
+    out[k] = lens[k]
+  }
+  for k in 0..ndist {
+    out[288 + k] = lens[nlit + k]
+  }
+  out[320] = bp
+  out
+}
+
+// ================================================================ pixels
+
+// Adam7's seven passes: where each starts, and its steps.
+let PASS_X = [0, 4, 0, 2, 0, 1, 0]
+let PASS_Y = [0, 0, 4, 0, 2, 0, 1]
+let STEP_X = [8, 8, 4, 4, 2, 2, 1]
+let STEP_Y = [8, 8, 8, 4, 4, 2, 2]
+
+// What went wrong in the loops, as text.
+private fn trouble(n: Int) -> ! {
+  let why = match n {
+    1 -> "the pixel data is cut short"
+    2 -> "the pixel data is damaged"
+    3 -> "there is more pixel data than the image holds"
+    4 -> "a row has an unknown filter"
+    _ -> "the pixel data's checksum doesn't match: the file is damaged"
+  }
+  return Invalid("png: {why}")
+}
+
+/*
+  The zlib stream `data` as pixels. Three steps take turns: read a
+  block's codes, inflate into the ring until it is nearly full, and turn
+  the whole rows in it into pixels.
+*/
+private fn unpack(h: Header, data: Bytes, palette: List[Int], clear: List[Int], deep: Bool) -> List[Int]! {
+  if data.len() < 2 or data.byte(0) & 15 != 8 or data.byte(0) >> 4 > 7 or data.uint16_be(0) % 31 != 0 or data.byte(1) & 32 != 0 {
+    return Invalid("png: the pixel data isn't a zlib stream")
+  }
+
+  // Zeros after the end, so that eight bytes can always be read.
+  let z = data + (Bytes.from_list(List.filled(16, 0)) ?? data)
+  let end = 8 * data.len()
+  var bp = 16
+
+  let width = h.width
+  let color = h.color
+  let depth = h.depth
+  let clear0 = clear[0]
+  let clear1 = clear[1]
+  let clear2 = clear[2]
+  let channels = match color {
+    2 -> 3
+    4 -> 2
+    6 -> 4
+    _ -> 1
+  }
+  let bits = channels * depth
+  let bpp = bits < 8 ? 1 : bits / 8
+  let widest = (width * bits + 7) / 8
+
+  // The ring holds deflate's 32 KB window and at least two rows.
+  var size = 65536
+  while size < 2 * widest + 1024 {
+    size *= 2
+  }
+  let mask = size - 1
+  var ring = List.filled(size, 0)
+  var w = 0
+  var taken = 0
+
+  // Two rows, taking turns as this one and the one above; the 8 zeros
+  // before each stand for the pixels left of the image.
+  let stride = widest + 16
+  var rows = List.filled(2 * stride, 0)
+  var turn = 0
+
+  var px = List.filled(width * h.height, 0)
+  var s1 = 1
+  var s2 = 0
+  var bad = 0
+
+  // The rows of the pass being read.
+  let passes = h.interlaced ? 7 : 1
+  var pass = -1
+  var y = 0
+  var y_end = 0
+  var x0 = 0
+  var dx = 1
+  var dy = 1
+  var pass_w = 0
+  var row_bytes = 0
+
+  // The block being read: 0 none, 1 stored, 2 codes.
+  var block = 0
+  var last = false
+  var left = 0
+  var lit: List[Int] = []
+  var dist: List[Int] = []
+  var finished = false
+
+  while true {
+    // ---- the next pass that has pixels
+    while y >= y_end and pass < passes {
+      pass++
+      if pass < passes {
+        if h.interlaced {
+          x0 = PASS_X[pass]
+          y = PASS_Y[pass]
+          dx = STEP_X[pass]
+          dy = STEP_Y[pass]
+        }
+        y_end = h.height
+        pass_w = (width - x0 + dx - 1) / dx
+        row_bytes = (pass_w * bits + 7) / 8
+        if pass_w == 0 {
+          y_end = 0
+        }
+        for i in 0..rows.len() {
+          rows[i] = 0
+        }
+      }
+    }
+    if finished and (pass == passes or w - taken <= row_bytes) {
+      break
+    }
+
+    // ---- whole rows, out of the ring
+    while y < y_end and w - taken > row_bytes {
+      let filter = ring[taken & mask]
+      let cur = turn * stride + 8
+      let up = (1 - turn) * stride + 8
+      let start = taken + 1
+      s1 += filter
+      s2 += s1
+
+      // The row as it was sent, summed for the checksum on the way.
+      var i = 0
+      while i < row_bytes {
+        let to = i + 4096 < row_bytes ? i + 4096 : row_bytes
+        while i < to {
+          let v = ring[(start + i) & mask]
+          rows[cur + i] = v
+          s1 += v
+          s2 += s1
+          i++
+        }
+        s1 = s1 % 65521
+        s2 = s2 % 65521
+      }
+
+      // The filters (PNG 9.2): each byte was sent as a difference.
+      if filter == 1 {
+        for k in 0..row_bytes {
+          rows[cur + k] = (rows[cur + k] + rows[cur + k - bpp]) & 255
+        }
+      } else if filter == 2 {
+        for k in 0..row_bytes {
+          rows[cur + k] = (rows[cur + k] + rows[up + k]) & 255
+        }
+      } else if filter == 3 {
+        for k in 0..row_bytes {
+          rows[cur + k] = (rows[cur + k] + ((rows[cur + k - bpp] + rows[up + k]) >> 1)) & 255
+        }
+      } else if filter == 4 {
+        for k in 0..row_bytes {
+          let a = rows[cur + k - bpp]
+          let b = rows[up + k]
+          let c = rows[up + k - bpp]
+          let da = b - c
+          let db = a - c
+          let pa = da < 0 ? -da : da
+          let pb = db < 0 ? -db : db
+          let pc = da + db < 0 ? -(da + db) : da + db
+          let near = pb <= pc ? b : c
+          let best = pa <= pb and pa <= pc ? a : near
+          rows[cur + k] = (rows[cur + k] + best) & 255
+        }
+      } else if filter > 4 {
+        bad = 4
+        break
+      }
+
+      // The bytes as pixels.
+      var o = y * width + x0
+      if color == 6 {
+        if depth == 8 {
+          for k in 0..pass_w {
+            let s = cur + 4 * k
+            px[o + k * dx] = (rows[s] << 24) | (rows[s + 1] << 16) | (rows[s + 2] << 8) | rows[s + 3]
+          }
+        } else {
+          for k in 0..pass_w {
+            let s = cur + 8 * k
+            if deep {
+              px[o] = ((rows[s] << 56) | (rows[s + 1] << 48) | (rows[s + 2] << 40) | (rows[s + 3] << 32)
+                | (rows[s + 4] << 24) | (rows[s + 5] << 16) | (rows[s + 6] << 8) | rows[s + 7])
+            } else {
+              px[o] = (rows[s] << 24) | (rows[s + 2] << 16) | (rows[s + 4] << 8) | rows[s + 6]
+            }
+            o += dx
+          }
+        }
+      } else if color == 2 {
+        if depth == 8 {
+          for k in 0..pass_w {
+            let s = cur + 3 * k
+            px[o + k * dx] = (rows[s] << 24) | (rows[s + 1] << 16) | (rows[s + 2] << 8) | 255
+          }
+          if clear0 >= 0 {
+            let hidden = ((clear0 & 255) << 24) | ((clear1 & 255) << 16) | ((clear2 & 255) << 8) | 255
+            for k in 0..pass_w {
+              if px[o + k * dx] == hidden {
+                px[o + k * dx] = hidden - 255
+              }
+            }
+          }
+        } else {
+          for k in 0..pass_w {
+            let s = cur + 6 * k
+            let r = (rows[s] << 8) | rows[s + 1]
+            let g = (rows[s + 2] << 8) | rows[s + 3]
+            let b = (rows[s + 4] << 8) | rows[s + 5]
+            let a = r == clear0 and g == clear1 and b == clear2 ? 0 : 0xFFFF
+            if deep {
+              px[o] = (r << 48) | (g << 32) | (b << 16) | a
+            } else {
+              px[o] = ((r >> 8) << 24) | ((g >> 8) << 16) | ((b >> 8) << 8) | (a & 255)
+            }
+            o += dx
+          }
+        }
+      } else if color == 4 {
+        for k in 0..pass_w {
+          if depth == 8 {
+            px[o] = (rows[cur + 2 * k] * 0x1010100) | rows[cur + 2 * k + 1]
+          } else {
+            let s = cur + 4 * k
+            if deep {
+              px[o] = (((rows[s] << 8) | rows[s + 1]) * 0x100010000) | (((rows[s] << 8) | rows[s + 1]) << 48)
+              px[o] = (px[o] & (-0x10000)) | (rows[s + 2] << 8) | rows[s + 3]
+            } else {
+              px[o] = (rows[s] * 0x1010100) | rows[s + 2]
+            }
+          }
+          o += dx
+        }
+      } else if depth == 16 {
+        for k in 0..pass_w {
+          let v = (rows[cur + 2 * k] << 8) | rows[cur + 2 * k + 1]
+          let a = v == clear0 ? 0 : 0xFFFF
+          if deep {
+            px[o] = (v << 48) | (v << 32) | (v << 16) | a
+          } else {
+            px[o] = ((v >> 8) * 0x1010100) | (a & 255)
+          }
+          o += dx
+        }
+      } else {
+        // One sample of 1 to 8 bits: a grey, or a place in the palette.
+        let top = (1 << depth) - 1
+        let scale = 255 / top
+        for k in 0..pass_w {
+          let bit = k * depth
+          let v = (rows[cur + (bit >> 3)] >> (8 - depth - (bit & 7))) & top
+          if color == 3 {
+            px[o] = palette[v]
+          } else {
+            px[o] = (v * scale * 0x1010100) | (v == clear0 ? 0 : 255)
+          }
+          o += dx
+        }
+      }
+
+      taken = start + row_bytes
+      turn = 1 - turn
+      y += dy
+    }
+    if bad > 0 {
+      break
+    }
+    if y >= y_end and pass < passes {
+      continue
+    }
+    if pass == passes and w > taken {
+      bad = 3
+      break
+    }
+
+    // ---- the next block
+    if block == 0 {
+      if last {
+        finished = true
+        continue
+      }
+      let v = z.uint16_le(bp >> 3) >> (bp & 7)
+      last = v & 1 == 1
+      let kind = (v >> 1) & 3
+      bp += 3
+      if bp > end {
+        bad = 1
+        break
+      }
+      if kind == 0 {
+        let at = (bp + 7) >> 3
+        if at + 4 > data.len() {
+          bad = 1
+          break
+        }
+        left = z.uint16_le(at)
+        if left != z.uint16_le(at + 2) ^ 0xFFFF {
+          bad = 2
+          break
+        }
+        bp = 8 * (at + 4)
+        if bp + 8 * left > end {
+          bad = 1
+          break
+        }
+        block = 1
+      } else if kind == 3 {
+        bad = 2
+        break
+      } else {
+        var lens: List[Int] = []
+        if kind == 1 {
+          lens = fixed_lengths()
+        } else {
+          lens = read_lengths(z, bp, end)
+          bp = lens[320]
+          if bp < 0 {
+            bad = 2
+            break
+          }
+        }
+        lit = code_table(lens, 0, 288, false)
+        dist = code_table(lens, 288, 32, true)
+        if lit[lit.len() - 1] + dist[dist.len() - 1] > 0 {
+          bad = 2
+          break
+        }
+        block = 2
+      }
+    }
+
+    // ---- inflate, while the ring has room for the longest copy
+    let stop = taken + size - 300
+    if block == 1 {
+      let from = bp >> 3
+      let n = left < stop - w ? left : stop - w
+      for k in 0..n {
+        ring[(w + k) & mask] = z.byte(from + k)
+      }
+      w += n
+      bp += 8 * n
+      left -= n
+      if left == 0 {
+        block = 0
+      }
+      continue
+    }
+
+    while w < stop {
+      if bp > end {
+        bad = 1
+        break
+      }
+      var v = z.int64_le(bp >> 3) >> (bp & 7)
+      var e = lit[v & 1023]
+      if e & 0xFF0000 == 0 {
+        // Often several literals in a row: 57 bits hold three.
+        ring[w & mask] = e >> 24
+        w++
+        v = v >> (e & 255)
+        bp += e & 255
+        e = lit[v & 1023]
+        if e & 0xFF0000 == 0 {
+          ring[w & mask] = e >> 24
+          w++
+          bp += e & 255
+          continue
+        }
+        if bp > end {
+          bad = 1
+          break
+        }
+        v = z.int64_le(bp >> 3) >> (bp & 7)
+      }
+      if (e >> 16) & 255 == K_LONG {
+        e = lit[(e >> 24) + ((v >> 10) & ((1 << ((e >> 8) & 255)) - 1))]
+        if e & 0xFF0000 == 0 {
+          ring[w & mask] = e >> 24
+          w++
+          bp += e & 255
+          continue
+        }
+      }
+      let kind = (e >> 16) & 255
+      if kind == K_END {
+        bp += e & 255
+        block = 0
+        break
+      }
+      if kind != K_COPY {
+        bad = 2
+        break
+      }
+
+      // A copy: its length, then how far back it starts.
+      let l = e & 255
+      let lx = (e >> 8) & 255
+      let len = (e >> 24) + ((v >> l) & ((1 << lx) - 1))
+      v = v >> (l + lx)
+      var d = dist[v & 1023]
+      if (d >> 16) & 255 == K_LONG {
+        d = dist[(d >> 24) + ((v >> 10) & ((1 << ((d >> 8) & 255)) - 1))]
+      }
+      let dl = d & 255
+      let ex = (d >> 8) & 255
+      let far = (d >> 24) + ((v >> dl) & ((1 << ex) - 1))
+      if (d >> 16) & 255 != K_COPY or far > w {
+        bad = 2
+        break
+      }
+      bp += l + lx + dl + ex
+      let to = w & mask
+      let from = (w - far) & mask
+      if to + len <= size and from + len <= size {
+        for k in 0..len {
+          ring[to + k] = ring[from + k]
+        }
+      } else {
+        for k in 0..len {
+          ring[(to + k) & mask] = ring[(from + k) & mask]
+        }
+      }
+      w += len
+    }
+    if bad > 0 {
+      break
+    }
+  }
+
+  if bad > 0 {
+    trouble(bad)
+  }
+  if bp > end or y < y_end or pass < passes {
+    trouble(1)
+  }
+  let at = (bp + 7) >> 3
+  if at + 4 > data.len() {
+    trouble(1)
+  }
+  if z.uint32_be(at) != (s2 << 16) | s1 {
+    trouble(5)
+  }
+  px
+}
+
+// ================================================================ writing
+
+// How an image can be written: PNG's colour type and depth, and its
+// palette (empty but for colour type 3).
+type Plan {
+  color: Int
+  depth: Int
+  palette: List[Int]
+}
+
+/*
+  Looks at every pixel once. The list it gives holds: whether all are
+  opaque, whether all are grey, the fewest bits that hold every grey, the
+  number of different colours (257 for more than 256), and the colours.
+*/
+private fn survey(px: List[Int]) -> List[Int] {
+  var out = List.filled(4 + 256, 0)
+  var slots = List.filled(1024, -1)
+  var and_all = 255
+  var tint = 0
+  var bits = 1
+  var n = 0
+  var before = -1
+
+  for i in 0..px.len() {
+    let p = px[i] & 0xFFFFFFFF
+    if p == before {
+      continue
+    }
+    before = p
+    and_all = and_all & p
+    let g = (p >> 8) & 255
+    tint = tint | ((p >> 24) ^ g) | (((p >> 16) & 255) ^ g)
+    if bits < 8 {
+      if g % 17 != 0 {
+        bits = 8
+      } else if g % 85 != 0 {
+        bits = 4
+      } else if g % 255 != 0 and bits < 2 {
+        bits = 2
+      }
+    }
+
+    // The colours seen, in a small hash table.
+    if n <= 256 {
+      var at = ((p * 0x9E3779B) >> 22) & 1023
+      while slots[at] != -1 and slots[at] != p {
+        at = (at + 1) & 1023
+      }
+      if slots[at] == -1 {
+        if n < 256 {
+          slots[at] = p
+          out[4 + n] = p
+        }
+        n++
+      }
+    }
+  }
+  out[0] = and_all == 255 ? 1 : 0
+  out[1] = tint == 0 ? 1 : 0
+  out[2] = bits
+  out[3] = n
+  out
+}
+
+private fn plan(m: image.Image) -> Plan {
+  if m.depth == 16 {
+    let s = survey_deep(m.pixels)
+    return Plan(color: (s & 2 == 2 ? 0 : 2) + (s & 1 == 1 ? 0 : 4), depth: 16, palette: [])
+  }
+  let s = survey(m.pixels)
+  let opaque = s[0] == 1
+  let gray = s[1] == 1
+  let n = s[3]
+
+  // The bits a palette needs, against those of the plain way. For a
+  // small image its own bytes count too.
+  let index = n <= 2 ? 1 : (n <= 4 ? 2 : (n <= 16 ? 4 : 8))
+  var plain = Plan(color: 6, depth: 8, palette: [])
+  var bits = 32
+  if gray and opaque {
+    plain = Plan(color: 0, depth: s[2], palette: [])
+    bits = s[2]
+  } else if gray {
+    plain = Plan(color: 4, depth: 8, palette: [])
+    bits = 16
+  } else if opaque {
+    plain = Plan(color: 2, depth: 8, palette: [])
+    bits = 24
+  }
+  let pixels = m.pixels.len()
+  if n > 256 or pixels * index / 8 + 4 * n + 24 >= pixels * bits / 8 {
+    return plain
+  }
+
+  // Colours that aren't opaque come first, so that tRNS can stop there.
+  var palette: List[Int] = []
+  for i in 0..n {
+    if s[4 + i] & 255 != 255 {
+      palette.push(s[4 + i])
+    }
+  }
+  for i in 0..n {
+    if s[4 + i] & 255 == 255 {
+      palette.push(s[4 + i])
+    }
+  }
+  Plan(color: 3, depth: index, palette: palette)
+}
+
+// For 16 bits a sample: 1 when all pixels are opaque, plus 2 when all are grey.
+private fn survey_deep(px: List[Int]) -> Int {
+  var and_all = 0xFFFF
+  var tint = 0
+  for i in 0..px.len() {
+    let p = px[i]
+    and_all = and_all & p
+    tint = tint | (((p >> 48) ^ (p >> 32)) & 0xFFFF) | (((p >> 32) ^ (p >> 16)) & 0xFFFF)
+  }
+  (and_all == 0xFFFF ? 1 : 0) + (tint == 0 ? 2 : 0)
+}
+
+// The image as a PNG file, its data compressed at `level` (0 to 9).
+fn encode(m: image.Image, level: Int) -> Bytes {
+  let p = plan(m)
+  let crcs = crc_table()
+  var parts = [Bytes.from_list([137, 80, 78, 71, 13, 10, 26, 10]) ?? "".to_bytes()]
+  parts.push(chunk(crcs, "IHDR", number(m.width) + number(m.height) + bytes([p.depth, p.color, 0, 0, 0])))
+
+  if p.color == 3 {
+    var colors: List[Int] = []
+    var alphas: List[Int] = []
+    for i in 0..p.palette.len() {
+      let c = p.palette[i]
+      colors.push(c >> 24)
+      colors.push((c >> 16) & 255)
+      colors.push((c >> 8) & 255)
+      if c & 255 != 255 {
+        alphas.push(c & 255)
+      }
+    }
+    parts.push(chunk(crcs, "PLTE", bytes(colors)))
+    if alphas.len() > 0 {
+      parts.push(chunk(crcs, "tRNS", bytes(alphas)))
+    }
+  }
+  parts.push(chunk(crcs, "IDAT", pack(m, p, level)))
+  parts.push(chunk(crcs, "IEND", "".to_bytes()))
+  join(parts)
+}
+
+private fn chunk(crcs: List[Int], kind: String, data: Bytes) -> Bytes {
+  let body = kind.to_bytes() + data
+  number(data.len()) + body + number(crc32(crcs, body, 0, body.len()))
+}
+
+// A list whose items are all 0 to 255, as Bytes.
+fn bytes(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) ?? "".to_bytes()
+}
+
+// Four bytes, the biggest first.
+private fn number(n: Int) -> Bytes {
+  bytes([(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255])
+}
+
+// The rows, filtered and compressed: a zlib stream.
+private fn pack(m: image.Image, p: Plan, level: Int) -> Bytes {
+  let px = m.pixels
+  let width = m.width
+  let color = p.color
+  let depth = p.depth
+  let channels = match color {
+    2 -> 3
+    4 -> 2
+    6 -> 4
+    _ -> 1
+  }
+  let bits = channels * depth
+  let bpp = bits < 8 ? 1 : bits / 8
+  let row_bytes = (width * bits + 7) / 8
+
+  // Filters help photos and gradients, not palettes or few greys.
+  let filtering = color != 3 and depth >= 8
+
+  // Where each colour is in the palette: a small hash table.
+  var slots = List.filled(1024, -1)
+  var places = List.filled(1024, 0)
+  for i in 0..p.palette.len() {
+    var at = ((p.palette[i] * 0x9E3779B) >> 22) & 1023
+    while slots[at] != -1 {
+      at = (at + 1) & 1023
+    }
+    slots[at] = p.palette[i]
+    places[at] = i
+  }
+
+  // As many rows at a time as fit in about half a megabyte.
+  let batch = 524288 / (row_bytes + 1) + 1
+  let stride = row_bytes + 16
+  var rows = List.filled(2 * stride, 0)
+  var turn = 0
+  var parts: List[Bytes] = []
+  var s1 = 1
+  var s2 = 0
+  var y = 0
+
+  while y < m.height {
+    let y_end = y + batch < m.height ? y + batch : m.height
+    var out = List.filled((y_end - y) * (row_bytes + 1), 0)
+    var o = 0
+
+    while y < y_end {
+      let cur = turn * stride + 8
+      let up = (1 - turn) * stride + 8
+      let from = y * width
+
+      // The pixels as bytes.
+      if color == 6 {
+        if depth == 8 {
+          for x in 0..width {
+            let v = px[from + x]
+            rows[cur + 4 * x] = v >> 24
+            rows[cur + 4 * x + 1] = (v >> 16) & 255
+            rows[cur + 4 * x + 2] = (v >> 8) & 255
+            rows[cur + 4 * x + 3] = v & 255
+          }
+        } else {
+          for x in 0..width {
+            let v = px[from + x]
+            for k in 0..8 {
+              rows[cur + 8 * x + k] = (v >> (56 - 8 * k)) & 255
+            }
+          }
+        }
+      } else if color == 2 {
+        if depth == 8 {
+          for x in 0..width {
+            let v = px[from + x]
+            rows[cur + 3 * x] = v >> 24
+            rows[cur + 3 * x + 1] = (v >> 16) & 255
+            rows[cur + 3 * x + 2] = (v >> 8) & 255
+          }
+        } else {
+          for x in 0..width {
+            let v = px[from + x]
+            for k in 0..6 {
+              rows[cur + 6 * x + k] = (v >> (56 - 8 * k)) & 255
+            }
+          }
+        }
+      } else if color == 4 {
+        for x in 0..width {
+          let v = px[from + x]
+          if depth == 8 {
+            rows[cur + 2 * x] = v >> 24
+            rows[cur + 2 * x + 1] = v & 255
+          } else {
+            for k in 0..4 {
+              rows[cur + 4 * x + k] = (v >> (24 - 8 * k)) & 255
+            }
+          }
+        }
+      } else if depth == 16 {
+        for x in 0..width {
+          let v = px[from + x]
+          rows[cur + 2 * x] = (v >> 56) & 255
+          rows[cur + 2 * x + 1] = (v >> 48) & 255
+        }
+      } else {
+        for x in 0..row_bytes {
+          rows[cur + x] = 0
+        }
+        var before = -1
+        var v = 0
+        for x in 0..width {
+          let c = px[from + x] & 0xFFFFFFFF
+          if color == 0 {
+            v = c >> (32 - depth)
+          } else if c != before {
+            var at = ((c * 0x9E3779B) >> 22) & 1023
+            while slots[at] != c {
+              at = (at + 1) & 1023
+            }
+            v = places[at]
+            before = c
+          }
+          let bit = x * depth
+          rows[cur + (bit >> 3)] = rows[cur + (bit >> 3)] | (v << (8 - depth - (bit & 7)))
+        }
+      }
+
+      // The filter whose differences are smallest in total: what the
+      // PNG specification suggests, and what most encoders do.
+      var filter = 0
+      if filtering {
+        var t0 = 0
+        var t1 = 0
+        var t2 = 0
+        var t3 = 0
+        var t4 = 0
+        for k in 0..row_bytes {
+          let v = rows[cur + k]
+          let a = rows[cur + k - bpp]
+          let b = rows[up + k]
+          let c = rows[up + k - bpp]
+          let da = b - c
+          let db = a - c
+          let pa = da < 0 ? -da : da
+          let pb = db < 0 ? -db : db
+          let pc = da + db < 0 ? -(da + db) : da + db
+          let near = pb <= pc ? b : c
+          let best = pa <= pb and pa <= pc ? a : near
+
+          let d1 = (v - a) & 255
+          let d2 = (v - b) & 255
+          let d3 = (v - ((a + b) >> 1)) & 255
+          let d4 = (v - best) & 255
+          t0 += v < 128 ? v : 256 - v
+          t1 += d1 < 128 ? d1 : 256 - d1
+          t2 += d2 < 128 ? d2 : 256 - d2
+          t3 += d3 < 128 ? d3 : 256 - d3
+          t4 += d4 < 128 ? d4 : 256 - d4
+        }
+        var least = t0
+        if t1 < least {
+          least = t1
+          filter = 1
+        }
+        if t2 < least {
+          least = t2
+          filter = 2
+        }
+        if t3 < least {
+          least = t3
+          filter = 3
+        }
+        if t4 < least {
+          filter = 4
+        }
+      }
+
+      out[o] = filter
+      o++
+      if filter == 0 {
+        for k in 0..row_bytes {
+          out[o + k] = rows[cur + k]
+        }
+      } else if filter == 1 {
+        for k in 0..row_bytes {
+          out[o + k] = (rows[cur + k] - rows[cur + k - bpp]) & 255
+        }
+      } else if filter == 2 {
+        for k in 0..row_bytes {
+          out[o + k] = (rows[cur + k] - rows[up + k]) & 255
+        }
+      } else if filter == 3 {
+        for k in 0..row_bytes {
+          out[o + k] = (rows[cur + k] - ((rows[cur + k - bpp] + rows[up + k]) >> 1)) & 255
+        }
+      } else {
+        for k in 0..row_bytes {
+          let a = rows[cur + k - bpp]
+          let b = rows[up + k]
+          let c = rows[up + k - bpp]
+          let da = b - c
+          let db = a - c
+          let pa = da < 0 ? -da : da
+          let pb = db < 0 ? -db : db
+          let pc = da + db < 0 ? -(da + db) : da + db
+          let near = pb <= pc ? b : c
+          let best = pa <= pb and pa <= pc ? a : near
+          out[o + k] = (rows[cur + k] - best) & 255
+        }
+      }
+
+      // Adler-32, brought back under its modulus every 4,096 bytes.
+      s1 += filter
+      s2 += s1
+      var i = 0
+      while i < row_bytes {
+        let to = i + 4096 < row_bytes ? i + 4096 : row_bytes
+        while i < to {
+          s1 += out[o + i]
+          s2 += s1
+          i++
+        }
+        s1 = s1 % 65521
+        s2 = s2 % 65521
+      }
+      o += row_bytes
+      turn = 1 - turn
+      y++
+    }
+    parts.push(bytes(out))
+  }
+
+  // gzip's data without its 10-byte header and 8-byte ending is plain
+  // deflate, which zlib wraps in its own two bytes and checksum.
+  let g = gzip.compress_level(join(parts), level)
+  bytes([0x78, 0x9C]) + g.slice(10, g.len() - 8) + number(((s2 % 65521) << 16) | (s1 % 65521))
+}

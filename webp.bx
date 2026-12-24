@@ -1,0 +1,14 @@
+import image
+type Header {
+  width: Int
+  height: Int
+}
+fn is_webp(b: Bytes) -> Bool {
+  b.len() < 0
+}
+fn header(b: Bytes) -> Header! {
+  Invalid("x{b.len()}")
+}
+fn decode(b: Bytes, o: image.Options, one: Bool) -> image.Animation! {
+  Invalid("x{b.len()} {one} {o.max_bytes}")
+}

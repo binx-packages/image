@@ -1,0 +1,345 @@
+/*
+  gif: the GIF part of `image` (GIF87a and GIF89a).
+
+  Reads the first frame or all of them, each as a viewer shows it: drawn
+  over what the frames before left, as their disposal methods say.
+  Transparency, interlacing and local palettes included. Where there is
+  no picture yet the image is transparent, as in browsers; the file's
+  background colour isn't used.
+*/
+
+import image
+
+type Header {
+  width: Int
+  height: Int
+}
+
+fn is_gif(b: Bytes) -> Bool {
+  // "GIF87a" or "GIF89a"
+  b.len() >= 6 and b.uint32_be(0) == 0x47494638 and (b.uint16_be(4) == 0x3761 or b.uint16_be(4) == 0x3961)
+}
+
+fn header(b: Bytes) -> Header! {
+  if not is_gif(b) {
+    return Invalid("gif: not a GIF file")
+  }
+  if b.len() < 13 {
+    return Invalid("gif: the file is cut short in its header")
+  }
+  let h = Header(b.uint16_le(6), b.uint16_le(8))
+  if h.width == 0 or h.height == 0 {
+    return Invalid("gif: a size of {h.width} x {h.height} isn't valid")
+  }
+  h
+}
+
+// A palette's colours as pixels: `n` of them from `at`.
+private fn colors(b: Bytes, at: Int, n: Int) -> List[Int]! {
+  if at + 3 * n > b.len() {
+    return Invalid("gif: the file is cut short in a palette")
+  }
+  var out = List.filled(n, 0)
+  for i in 0..n {
+    out[i] = (b.byte(at + 3 * i) << 24) | (b.uint16_be(at + 3 * i + 1) << 8) | 0xFF
+  }
+  out
+}
+
+// The frames, or only the first one. The caller has checked the limits
+// for one frame.
+fn decode(b: Bytes, o: image.Options, one: Bool) -> image.Animation! {
+  let h = header(b)
+  let width = h.width
+  let flags = b.byte(10)
+  var p = 13
+  var shared: List[Int] = []
+  if flags & 128 != 0 {
+    let n = 2 << (flags & 7)
+    shared = colors(b, p, n)
+    p += 3 * n
+  }
+
+  var frames: List[image.Frame] = []
+  var plays = 1
+  var canvas = List.filled(width * h.height, 0)
+  var under = canvas
+
+  // What the control block before a frame says about it.
+  var delay = 0
+  var clear = -1
+  var disposal = 0
+
+  while true {
+    // Some files end without the closing byte: what came is whole.
+    if p >= b.len() and frames.len() > 0 {
+      break
+    }
+    if p + 2 > b.len() and (p >= b.len() or b.byte(p) != 0x3B) {
+      return Invalid("gif: the file is cut short")
+    }
+    let kind = b.byte(p)
+    if kind == 0x3B {
+      break
+    }
+
+    if kind == 0x21 {
+      // ---- an extension: a frame's timing, how often to play, a comment
+      let label = b.byte(p + 1)
+      p += 2
+      if label == 0xF9 {
+        if p + 6 > b.len() or b.byte(p) != 4 {
+          return Invalid("gif: a frame's control block is damaged")
+        }
+        let f = b.byte(p + 1)
+        disposal = (f >> 2) & 7
+        delay = 10 * b.uint16_le(p + 2)
+        clear = f & 1 == 1 ? b.byte(p + 4) : -1
+      } else if label == 0xFF and p + 16 <= b.len() and b.byte(p) == 11 and is_loop_block(b, p) {
+        // 0 is for ever; n is n times more after the first.
+        let n = b.uint16_le(p + 14)
+        plays = n == 0 ? 0 : n + 1
+      }
+      p = skip_blocks(b, p)
+      if p < 0 {
+        return Invalid("gif: the file is cut short in an extension")
+      }
+      continue
+    }
+    if kind != 0x2C {
+      return Invalid("gif: an unknown block ({kind}) at byte {p}")
+    }
+
+    // ---- a frame
+    if p + 11 > b.len() {
+      return Invalid("gif: the file is cut short in a frame")
+    }
+    if frames.len() >= o.max_frames {
+      return Invalid("gif: more than {o.max_frames} frames", {"too_large": "yes"})
+    }
+    image.check_pixels(width, h.height, frames.len() * width * h.height, o)
+    let left = b.uint16_le(p + 1)
+    let top = b.uint16_le(p + 3)
+    let w = b.uint16_le(p + 5)
+    let fh = b.uint16_le(p + 7)
+    let f = b.byte(p + 9)
+    p += 10
+    image.check_pixels(w, fh, 0, o)
+    var palette = shared
+    if f & 128 != 0 {
+      let n = 2 << (f & 7)
+      palette = colors(b, p, n)
+      p += 3 * n
+    }
+    if palette.len() == 0 {
+      return Invalid("gif: a frame has no palette")
+    }
+    if p >= b.len() or b.byte(p) < 1 or b.byte(p) > 11 {
+      return Invalid("gif: a frame's code size isn't valid")
+    }
+
+    let places = lzw(b, p, w * fh)
+    let status = places[w * fh]
+    p = places[w * fh + 1]
+    if status == 1 {
+      return Invalid("gif: a frame's data ends too early")
+    }
+    if status == 2 {
+      return Invalid("gif: a frame's data is damaged")
+    }
+
+    // Onto the canvas. Interlaced rows come in four passes.
+    if disposal == 3 {
+      under = canvas
+    }
+    let count = palette.len()
+    var from = 0
+    var bad = false
+    let woven = f & 64 != 0
+    for pass in 0..(woven ? 4 : 1) {
+      var y = 0
+      var step = 1
+      if woven {
+        y = pass == 0 ? 0 : 8 >> pass
+        step = pass == 0 ? 8 : 16 >> pass
+      }
+      while y < fh {
+        if top + y < h.height {
+          for x in 0..w {
+            let v = places[from + x]
+            if v != clear and left + x < width {
+              if v >= count {
+                bad = true
+              } else {
+                canvas[(top + y) * width + left + x] = palette[v]
+              }
+            }
+          }
+        }
+        from += w
+        y += step
+      }
+    }
+    if bad {
+      return Invalid("gif: a frame uses a colour that isn't in its palette")
+    }
+    frames.push(image.Frame(image.Image(width, h.height, canvas, 8), delay))
+    if one {
+      break
+    }
+
+    // What the next frame is drawn on.
+    if disposal == 2 {
+      let x1 = left + w < width ? left + w : width
+      let y1 = top + fh < h.height ? top + fh : h.height
+      for y in top..y1 {
+        for x in left..x1 {
+          canvas[y * width + x] = 0
+        }
+      }
+    } else if disposal == 3 {
+      canvas = under
+    }
+    delay = 0
+    clear = -1
+    disposal = 0
+  }
+
+  if frames.len() == 0 {
+    return Invalid("gif: there is no picture in the file")
+  }
+  image.Animation(frames, plays)
+}
+
+// NETSCAPE2.0 (or ANIMEXTS1.0), and its block 3 bytes long starting with 1.
+private fn is_loop_block(b: Bytes, p: Int) -> Bool {
+  let name = b.slice(p + 1, p + 12)
+  (name == "NETSCAPE2.0".to_bytes() or name == "ANIMEXTS1.0".to_bytes()) and b.byte(p + 12) == 3 and b.byte(p + 13) == 1
+}
+
+// The byte after a chain of blocks, or -1 when the file ends in it.
+private fn skip_blocks(b: Bytes, from: Int) -> Int {
+  var p = from
+  while p < b.len() {
+    let n = b.byte(p)
+    p += n + 1
+    if n == 0 {
+      return p
+    }
+  }
+  -1
+}
+
+/*
+  A frame's `n` palette places, unpacked (LZW with codes that grow from
+  the code size + 1 to 12 bits, least significant bit first). After them,
+  0 when all is well, 1 for too little data, 2 for a code that can't be;
+  then the byte after the data.
+*/
+private fn lzw(b: Bytes, at: Int, n: Int) -> List[Int] {
+  var out = List.filled(n + 2, 0)
+  let size = b.byte(at)
+  let wipe = 1 << size
+  let end = wipe + 1
+
+  // Each code's string: the code before its last item, that item, its
+  // first item and its length.
+  var prefix = List.filled(4096, 0)
+  var suffix = List.filled(4096, 0)
+  var first = List.filled(4096, 0)
+  var length = List.filled(4096, 1)
+  for i in 0..wipe {
+    suffix[i] = i
+    first[i] = i
+  }
+
+  var p = at + 1
+  var left = 0
+  var buf = 0
+  var cnt = 0
+  var width = size + 1
+  var next = end + 1
+  var before = -1
+  var o = 0
+  var status = 0
+
+  while o < n {
+    while cnt < width {
+      if left == 0 {
+        if p >= b.len() or b.byte(p) == 0 {
+          status = 1
+          break
+        }
+        left = b.byte(p)
+        p++
+      }
+      if p >= b.len() {
+        status = 1
+        break
+      }
+      buf = buf | (b.byte(p) << cnt)
+      cnt += 8
+      p++
+      left--
+    }
+    if status > 0 {
+      break
+    }
+    let code = buf & ((1 << width) - 1)
+    buf = buf >> width
+    cnt -= width
+
+    if code == wipe {
+      width = size + 1
+      next = end + 1
+      before = -1
+      continue
+    }
+    if code == end {
+      status = 1
+      break
+    }
+    if code > next or (code == next and before < 0) or (before < 0 and code > wipe) or (code == next and next > 4095) {
+      status = 2
+      break
+    }
+
+    // The code being defined right now: the string before, and its own
+    // first item again.
+    if before >= 0 and next < 4096 {
+      prefix[next] = before
+      first[next] = first[before]
+      length[next] = length[before] + 1
+      suffix[next] = code == next ? first[before] : first[code]
+      next++
+      if next == 1 << width and width < 12 {
+        width++
+      }
+    }
+
+    // The string, from its last item to its first.
+    let len = length[code]
+    var c = code
+    var k = o + len - 1
+    while k >= o {
+      if k < n {
+        out[k] = suffix[c]
+      }
+      c = prefix[c]
+      k--
+    }
+    o += len
+    before = code
+  }
+
+  // Past what is left of the data (its end code, usually).
+  p += left
+  if status == 0 {
+    while p < b.len() and b.byte(p) != 0 {
+      p += b.byte(p) + 1
+    }
+  }
+  out[n] = status
+  out[n + 1] = p + 1
+  out
+}

@@ -1,0 +1,1292 @@
+/*
+  jpeg: the JPEG part of `image` (ITU-T T.81).
+
+  Reading: baseline, extended and progressive files with 8 bits a sample
+  and Huffman coding, which is every JPEG a camera, phone or browser
+  makes; grey, YCbCr, RGB, CMYK and YCCK; any subsampling; restart
+  markers; the EXIF orientation. The arithmetic (the inverse DCT, the
+  smooth upsampling of colours, the conversion to RGB) is the one
+  libjpeg and libjpeg-turbo use by default, so the pixels are the same
+  as theirs, bit for bit.
+
+  Writing: baseline, with the standard's tables scaled to a quality from
+  1 to 100, and colours at half size (4:2:0) or full size (4:4:4).
+
+  Two things keep memory down without a byte buffer that can change:
+  coefficients travel four to an Int and finished samples eight to an
+  Int, and a file with one scan is decoded one row of blocks at a time.
+*/
+
+import image
+import png
+
+// ================================================================ headers
+
+type Header {
+  width: Int
+  height: Int
+  components: Int
+  progressive: Bool
+
+  // EXIF orientation, 1 when there is none.
+  orientation: Int
+}
+
+fn is_jpeg(b: Bytes) -> Bool {
+  b.len() >= 3 and b.uint16_be(0) == 0xFFD8 and b.byte(2) == 0xFF
+}
+
+// The size and kind, from the segments before the pixels.
+fn header(b: Bytes) -> Header! {
+  if not is_jpeg(b) {
+    return Invalid("jpeg: not a JPEG file")
+  }
+  var orientation = 1
+  var p = 2
+  while true {
+    let s = segment(b, p)
+    if s.kind == 0xE1 and orientation == 1 {
+      orientation = exif_orientation(b, s.from, s.to)
+    }
+    if is_frame(s.kind) {
+      let f = frame(b, s)
+      return Header(f.width, f.height, f.parts.len(), f.progressive, orientation)
+    }
+    if s.kind == 0xDA or s.kind == 0xD9 {
+      return Invalid("jpeg: the pixels come before the image's size")
+    }
+    p = s.to
+  }
+}
+
+// A marker, and the contents of its segment.
+type Segment {
+  kind: Int
+  from: Int
+  to: Int
+}
+
+// The next segment from `at` on. Bytes that aren't a marker are passed
+// over, as other readers do.
+private fn segment(b: Bytes, at: Int) -> Segment! {
+  let p = next_marker(b, at)
+  if p < 0 {
+    return Invalid("jpeg: the file is cut short")
+  }
+  let kind = b.byte(p + 1)
+  if kind == 0xD8 or kind == 0xD9 or kind == 0x01 {
+    return Segment(kind, p + 2, p + 2)
+  }
+  if p + 4 > b.len() {
+    return Invalid("jpeg: the file is cut short")
+  }
+  let len = b.uint16_be(p + 2)
+  if len < 2 or p + 2 + len > b.len() {
+    return Invalid("jpeg: the file is cut short in a segment")
+  }
+  Segment(kind, p + 4, p + 2 + len)
+}
+
+// Where the next marker's 0xFF is (restart markers don't count), or -1.
+private fn next_marker(b: Bytes, at: Int) -> Int {
+  var p = at
+  while p + 1 < b.len() {
+    let k = b.byte(p + 1)
+    if b.byte(p) == 0xFF and k != 0 and k != 0xFF and (k < 0xD0 or k > 0xD7) {
+      return p
+    }
+    p++
+  }
+  -1
+}
+
+// The start-of-frame markers, whatever their coding.
+private fn is_frame(kind: Int) -> Bool {
+  kind >= 0xC0 and kind <= 0xCF and kind != 0xC4 and kind != 0xC8 and kind != 0xCC
+}
+
+// A colour component: its sampling, and where its blocks and samples are.
+type Part {
+  id: Int
+  h: Int
+  v: Int
+  table: Int
+
+  // Blocks across and down: of the picture itself, then rounded up to
+  // whole MCUs, which is what is stored.
+  bw: Int = 0
+  bh: Int = 0
+  stored_w: Int = 0
+  stored_h: Int = 0
+
+  // The first item of its coefficients and of its samples.
+  coefs: Int = 0
+  samples: Int = 0
+}
+
+type Picture {
+  width: Int
+  height: Int
+  progressive: Bool
+  parts: List[Part]
+  hmax: Int
+  vmax: Int
+}
+
+private fn frame(b: Bytes, s: Segment) -> Picture! {
+  let at = s.from
+  if s.kind != 0xC0 and s.kind != 0xC1 and s.kind != 0xC2 {
+    return Invalid("jpeg: this kind of JPEG (lossless or arithmetic coding, SOF{s.kind - 0xC0}) isn't supported")
+  }
+  if s.to - at < 6 {
+    return Invalid("jpeg: the frame header is cut short")
+  }
+  if b.byte(at) != 8 {
+    return Invalid("jpeg: {b.byte(at)} bits a sample aren't supported, only 8")
+  }
+  let height = b.uint16_be(at + 1)
+  let width = b.uint16_be(at + 3)
+  let n = b.byte(at + 5)
+  if width == 0 or height == 0 {
+    return Invalid("jpeg: a size of {width} x {height} isn't valid")
+  }
+  if (n != 1 and n != 3 and n != 4) or s.to - at != 6 + 3 * n {
+    return Invalid("jpeg: an image with {n} components isn't valid")
+  }
+
+  var parts: List[Part] = []
+  var hmax = 1
+  var vmax = 1
+  for i in 0..n {
+    let q = at + 6 + 3 * i
+    let h = b.byte(q + 1) >> 4
+    let v = b.byte(q + 1) & 15
+    if h < 1 or h > 4 or v < 1 or v > 4 or b.byte(q + 2) > 3 {
+      return Invalid("jpeg: a component's sampling or table isn't valid")
+    }
+    for other in parts {
+      if other.id == b.byte(q) {
+        return Invalid("jpeg: two components have the same number")
+      }
+    }
+    hmax = h > hmax ? h : hmax
+    vmax = v > vmax ? v : vmax
+
+    // Alone, a component is stored block by block whatever it says.
+    parts.push(Part(id: b.byte(q), h: n == 1 ? 1 : h, v: n == 1 ? 1 : v, table: b.byte(q + 2)))
+  }
+  if n == 1 {
+    hmax = 1
+    vmax = 1
+  }
+
+  let mw = (width + 8 * hmax - 1) / (8 * hmax)
+  let mh = (height + 8 * vmax - 1) / (8 * vmax)
+  var samples = 0
+  for i in 0..n {
+    var c = parts[i]
+    c.bw = ((width * c.h + hmax - 1) / hmax + 7) / 8
+    c.bh = ((height * c.v + vmax - 1) / vmax + 7) / 8
+    c.stored_w = mw * c.h
+    c.stored_h = mh * c.v
+    c.samples = samples
+    samples += c.stored_w * c.stored_h * 8
+    parts[i] = c
+  }
+  Picture(width, height, s.kind == 0xC2, parts, hmax, vmax)
+}
+
+// The orientation (1 to 8) in an APP1 segment's EXIF data; 1 when there
+// is none or it can't be read.
+private fn exif_orientation(b: Bytes, from: Int, to: Int) -> Int {
+  if to - from < 14 or b.uint32_be(from) != 0x45786966 or b.uint16_be(from + 4) != 0 {
+    return 1
+  }
+  let t = from + 6
+  let little = b.uint16_be(t) == 0x4949
+  let dir = t + (little ? b.uint32_le(t + 4) : b.uint32_be(t + 4))
+  if dir + 2 > to {
+    return 1
+  }
+  let n = little ? b.uint16_le(dir) : b.uint16_be(dir)
+  for i in 0..n {
+    let e = dir + 2 + 12 * i
+    if e + 12 > to {
+      return 1
+    }
+    if (little ? b.uint16_le(e) : b.uint16_be(e)) == 0x0112 {
+      let v = little ? b.uint16_le(e + 8) : b.uint16_be(e + 8)
+      return v >= 1 and v <= 8 ? v : 1
+    }
+  }
+  1
+}
+
+// ================================================================ tables
+
+// Where the 64 coefficients go, in the order the file has them. The 16
+// more catch runs that go past the end.
+let ZIGZAG = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+
+/*
+  A Huffman table, as 1344 numbers:
+
+    0 to 1023      what the next 10 bits mean: the bits the code takes in
+                   0-7, the symbol in 8-15; 0 when the code is longer.
+                   When the number that follows the code fits in the 10
+                   bits too: bit 16 is set, 0-7 count both, and the
+                   number + 1024 is from bit 17 on.
+    1024 to 1040   for each length, the first code past the last one
+    1041 to 1057   for each length, what turns a code into a place
+    1058 to 1313   the symbols
+*/
+let TABLE = 1344
+let LIMITS = 1024
+let SHIFTS = 1041
+let SYMBOLS = 1058
+
+// The table of a DHT segment's entry at `at`, or an empty list when its
+// codes aren't valid. `ac` tables get the numbers after short codes too.
+private fn huffman_table(b: Bytes, at: Int, count: Int, ac: Bool) -> List[Int] {
+  var t = List.filled(TABLE, 0)
+  var code = 0
+  var k = 0
+  for i in 0..count {
+    t[SYMBOLS + i] = b.byte(at + 16 + i)
+  }
+  for l in 1..17 {
+    let n = b.byte(at + l - 1)
+    t[SHIFTS + l] = k - code
+    for _i in 0..n {
+      if l <= 10 {
+        let sym = t[SYMBOLS + k]
+        let first = code << (10 - l)
+        for j in 0..1 << (10 - l) {
+          var e = (sym << 8) | l
+          let size = sym & 15
+          if ac and size > 0 and l + size <= 10 {
+            let raw = (j >> (10 - l - size)) & ((1 << size) - 1)
+            let v = raw < 1 << (size - 1) ? raw - (1 << size) + 1 : raw
+            e = ((v + 1024) << 17) | (1 << 16) | (sym << 8) | (l + size)
+          }
+          if first + j < 1024 {
+            t[first + j] = e
+          }
+        }
+      }
+      code++
+      k++
+    }
+    if code > 1 << l {
+      return []
+    }
+    t[LIMITS + l] = code
+    code = code << 1
+  }
+  t
+}
+
+// What the scans leave behind for the reading of the next.
+type Tables {
+  // Four quantisation tables of 64, in the block's own order.
+  quant: List[Int]
+  has_quant: List[Bool]
+
+  // Eight Huffman tables: 0 to 3 for DC, 4 to 7 for AC.
+  huff: List[Int]
+  has_huff: List[Bool]
+  restart: Int = 0
+}
+
+private fn read_quant(b: Bytes, s: Segment, given: Tables) -> Tables! {
+  var t = given
+  let zigzag = ZIGZAG
+  var p = s.from
+  while p < s.to {
+    let id = b.byte(p) & 15
+    let wide = b.byte(p) >> 4
+    p++
+    if id > 3 or wide > 1 or p + 64 * (wide + 1) > s.to {
+      return Invalid("jpeg: a quantisation table is damaged")
+    }
+    for i in 0..64 {
+      t.quant[64 * id + zigzag[i]] = wide == 1 ? b.uint16_be(p + 2 * i) : b.byte(p + i)
+    }
+    t.has_quant[id] = true
+    p += 64 * (wide + 1)
+  }
+  t
+}
+
+private fn read_huffman(b: Bytes, s: Segment, given: Tables) -> Tables! {
+  var t = given
+  var p = s.from
+  while p < s.to {
+    let kind = b.byte(p) >> 4
+    let id = b.byte(p) & 15
+    p++
+    var count = 0
+    if p + 16 <= s.to {
+      for i in 0..16 {
+        count += b.byte(p + i)
+      }
+    }
+    if kind > 1 or id > 3 or count == 0 or count > 256 or p + 16 + count > s.to {
+      return Invalid("jpeg: a Huffman table is damaged")
+    }
+    let one = huffman_table(b, p, count, kind == 1)
+    if one.len() == 0 {
+      return Invalid("jpeg: a Huffman table's codes aren't valid")
+    }
+    let at = (4 * kind + id) * TABLE
+    for i in 0..TABLE {
+      t.huff[at + i] = one[i]
+    }
+    t.has_huff[4 * kind + id] = true
+    p += 16 + count
+  }
+  t
+}
+
+// ================================================================ decoding
+
+// The most scans a file may have. Ten is usual; each one costs a pass
+// over the whole picture, however small its data is.
+let MAX_SCANS = 100
+
+private fn no_picture() -> Picture {
+  Picture(0, 0, false, [], 1, 1)
+}
+
+private fn trouble(n: Int) -> ! {
+  let why = match n {
+    1 -> "the pixel data is cut short"
+    2 -> "the pixel data is damaged"
+    _ -> "a restart marker is missing"
+  }
+  return Invalid("jpeg: {why}")
+}
+
+/*
+  The whole picture, not yet turned. The caller has checked the size
+  against the limits.
+
+  The loops that read the coefficients are written out here, one per kind
+  of scan, because a loop can only change the variables around it; each
+  starts with the same steps to keep at least 32 bits in `buf`.
+*/
+fn decode(data: Bytes) -> image.Image! {
+  if not is_jpeg(data) {
+    return Invalid("jpeg: not a JPEG file")
+  }
+
+  // An end marker after the end: nothing ever reads past it.
+  let b = data + png.bytes([0xFF, 0xD9, 0, 0, 0, 0, 0, 0, 0, 0])
+  let zigzag = ZIGZAG
+  var t = Tables(
+    quant: List.filled(256, 0),
+    has_quant: List.filled(4, false),
+    huff: List.filled(8 * TABLE, 0),
+    has_huff: List.filled(8, false),
+  )
+  var f = no_picture()
+  var coefs: List[Int] = []
+  var samples: List[Int] = []
+
+  // The quantisation table of each component, as it was at its first scan.
+  var quant = List.filled(256, 0)
+  var started = List.filled(4, false)
+  var jfif = false
+  var adobe = -1
+  var scans = 0
+  var windowed = false
+  var p = 2
+
+  while true {
+    let s = segment(b, p)
+    p = s.to
+    if s.kind == 0xD9 {
+      break
+    }
+    if s.kind == 0xDB {
+      t = read_quant(b, s, t)
+    } else if s.kind == 0xC4 {
+      t = read_huffman(b, s, t)
+    } else if s.kind == 0xDD {
+      if s.to - s.from != 2 {
+        return Invalid("jpeg: the restart interval is damaged")
+      }
+      t.restart = b.uint16_be(s.from)
+    } else if s.kind == 0xE0 and s.to - s.from >= 5 and b.uint32_be(s.from) == 0x4A464946 {
+      jfif = true
+    } else if s.kind == 0xEE and s.to - s.from >= 12 and b.uint32_be(s.from) == 0x41646F62 {
+      adobe = b.byte(s.from + 11)
+    } else if is_frame(s.kind) {
+      if f.width > 0 {
+        return Invalid("jpeg: there are two frame headers")
+      }
+      f = frame(b, s)
+      var total = 0
+      for c in f.parts {
+        total += c.stored_w * c.stored_h * 8
+      }
+      samples = List.filled(total, 0)
+    }
+    if s.kind != 0xDA {
+      continue
+    }
+
+    // ================================ a scan: which components, which part
+    if f.width == 0 {
+      return Invalid("jpeg: the pixels come before the image's size")
+    }
+    if windowed {
+      return Invalid("jpeg: there is a scan after the whole picture")
+    }
+    scans++
+    if scans > MAX_SCANS {
+      return Invalid("jpeg: more than {MAX_SCANS} scans")
+    }
+    let n = s.to > s.from ? b.byte(s.from) : 0
+    if n < 1 or n > f.parts.len() or s.to - s.from != 4 + 2 * n {
+      return Invalid("jpeg: a scan's header is damaged")
+    }
+    let from = b.byte(s.to - 3)
+    let to = b.byte(s.to - 2)
+    let high = b.byte(s.to - 1) >> 4
+    let low = b.byte(s.to - 1) & 15
+    if f.progressive {
+      if from > to or to > 63 or (from == 0 and to > 0) or (from > 0 and n > 1) or low > 13 or (high > 0 and high != low + 1) {
+        return Invalid("jpeg: a scan's part of the picture isn't valid")
+      }
+    } else if from != 0 or to != 63 or high != 0 or low != 0 {
+      return Invalid("jpeg: a scan's part of the picture isn't valid")
+    }
+
+    // The first scan with every component in a file that isn't
+    // progressive is the whole picture: a row of MCUs at a time is enough.
+    windowed = not f.progressive and n == f.parts.len()
+    if coefs.len() == 0 {
+      var total = 0
+      for i in 0..f.parts.len() {
+        var c = f.parts[i]
+        c.coefs = total
+        total += 16 * c.stored_w * (windowed ? c.v : c.stored_h)
+        f.parts[i] = c
+      }
+      coefs = List.filled(total, 0)
+    }
+
+    // The scan's blocks, in the order they come within an MCU: for each,
+    // its component, its place across and down, and its tables.
+    var who: List[Int] = []
+    var bx: List[Int] = []
+    var by: List[Int] = []
+    var dcs: List[Int] = []
+    var acs: List[Int] = []
+    var used = List.filled(4, false)
+    var units = 0
+    for i in 0..n {
+      let id = b.byte(s.from + 1 + 2 * i)
+      let dc = b.byte(s.from + 2 + 2 * i) >> 4
+      let ac = b.byte(s.from + 2 + 2 * i) & 15
+      var ci = -1
+      for k in 0..f.parts.len() {
+        if f.parts[k].id == id and not used[k] {
+          ci = k
+        }
+      }
+      if ci < 0 or dc > 3 or ac > 3 {
+        return Invalid("jpeg: a scan's header is damaged")
+      }
+      used[ci] = true
+      let needs_dc = from == 0 and high == 0
+      let needs_ac = to > 0
+      if (needs_dc and not t.has_huff[dc]) or (needs_ac and not t.has_huff[4 + ac]) {
+        return Invalid("jpeg: a scan's Huffman table is missing")
+      }
+      if not started[ci] {
+        if not t.has_quant[f.parts[ci].table] {
+          return Invalid("jpeg: a quantisation table is missing")
+        }
+        for k in 0..64 {
+          quant[64 * ci + k] = t.quant[64 * f.parts[ci].table + k]
+        }
+        started[ci] = true
+      }
+
+      let c = f.parts[ci]
+      units += c.h * c.v
+      for v in 0..(n == 1 ? 1 : c.v) {
+        for h in 0..(n == 1 ? 1 : c.h) {
+          who.push(ci)
+          bx.push(h)
+          by.push(v)
+          dcs.push(dc * TABLE)
+          acs.push((4 + ac) * TABLE)
+        }
+      }
+    }
+    if n > 1 and units > 10 {
+      return Invalid("jpeg: a scan has too many blocks per MCU")
+    }
+
+    // Alone, a component comes block by block, without those that only
+    // fill up the last MCUs.
+    let alone = f.parts[who[0]]
+    let across = n == 1 ? alone.bw : alone.stored_w / alone.h
+    let rows = n == 1 ? alone.bh : alone.stored_h / alone.v
+    let blocks = who.len()
+    var base = List.filled(blocks, 0)
+    var step = List.filled(blocks, 0)
+    var line = List.filled(blocks, 0)
+    for k in 0..blocks {
+      let c = f.parts[who[k]]
+      base[k] = c.coefs + 16 * (by[k] * c.stored_w + bx[k])
+      step[k] = 16 * (n == 1 ? 1 : c.h)
+      line[k] = windowed ? 0 : 16 * c.stored_w * (n == 1 ? 1 : c.v)
+    }
+
+    // ================================ its data
+    let huff = t.huff
+    let restart = t.restart
+    var until = restart > 0 ? restart : -1
+    var next_restart = 0
+    var before = List.filled(4, 0)
+    var buf = 0
+    var cnt = 0
+    var fake = 0
+    var run = 0
+    var bad = 0
+    var my = 0
+
+    while my < rows and bad == 0 {
+      var mx = 0
+
+      if not f.progressive {
+        // ---- sequential: every coefficient of each block
+        while mx < across {
+          if until == 0 {
+            // The rest of the byte is filler, then comes the marker.
+            while b.byte(p) == 0xFF and b.byte(p + 1) == 0xFF {
+              p++
+            }
+            if fake > cnt or cnt - fake > 7 or b.uint16_be(p) != 0xFFD0 + next_restart {
+              bad = 3
+              break
+            }
+            p += 2
+            next_restart = (next_restart + 1) & 7
+            until = restart
+            cnt = 0
+            fake = 0
+            for k in 0..4 {
+              before[k] = 0
+            }
+          }
+          until--
+
+          for k in 0..blocks {
+            let at = base[k] + my * line[k] + mx * step[k]
+            if cnt < 32 {
+              let v = b.uint32_be(p)
+              if (((v & 0x7F7F7F7F) + 0x01010101) & v & 0x80808080) == 0 {
+                buf = (buf << 32) | v
+                cnt += 32
+                p += 4
+              } else {
+                while cnt <= 48 {
+                  var v1 = b.byte(p)
+                  if v1 == 0xFF and b.byte(p + 1) != 0 {
+                    v1 = 0
+                    fake += 8
+                  } else {
+                    p += v1 == 0xFF ? 2 : 1
+                  }
+                  buf = (buf << 8) | v1
+                  cnt += 8
+                }
+              }
+            }
+
+            // The DC coefficient: a size, then the difference.
+            let dt = dcs[k]
+            var e = huff[dt + ((buf >> (cnt - 10)) & 1023)]
+            if e == 0 {
+              var l = 11
+              while l <= 16 and (buf >> (cnt - l)) & ((1 << l) - 1) >= huff[dt + LIMITS + l] {
+                l++
+              }
+              if l > 16 {
+                bad = 2
+                break
+              }
+              e = (huff[dt + SYMBOLS + ((((buf >> (cnt - l)) & ((1 << l) - 1)) + huff[dt + SHIFTS + l]) & 255)] << 8) | l
+            }
+            cnt -= e & 255
+            let size = e >> 8
+            if size > 0 {
+              if size > 16 {
+                bad = 2
+                break
+              }
+              cnt -= size
+              let raw = (buf >> cnt) & ((1 << size) - 1)
+              before[who[k]] += raw < 1 << (size - 1) ? raw - (1 << size) + 1 : raw
+            }
+            coefs[at] = coefs[at] | (before[who[k]] & 0xFFFF)
+
+            // The 63 others: runs of zeros, each followed by a number.
+            let dta = acs[k]
+            var z = 1
+            while z < 64 {
+              if cnt < 32 {
+                let v = b.uint32_be(p)
+                if (((v & 0x7F7F7F7F) + 0x01010101) & v & 0x80808080) == 0 {
+                  buf = (buf << 32) | v
+                  cnt += 32
+                  p += 4
+                } else {
+                  while cnt <= 48 {
+                    var v1 = b.byte(p)
+                    if v1 == 0xFF and b.byte(p + 1) != 0 {
+                      v1 = 0
+                      fake += 8
+                    } else {
+                      p += v1 == 0xFF ? 2 : 1
+                    }
+                    buf = (buf << 8) | v1
+                    cnt += 8
+                  }
+                }
+              }
+              var a = huff[dta + ((buf >> (cnt - 10)) & 1023)]
+              if a & 0x10000 != 0 {
+                cnt -= a & 255
+                z += (a >> 12) & 15
+                if z > 63 {
+                  bad = 2
+                  break
+                }
+                let i = zigzag[z]
+                coefs[at + (i >> 2)] = coefs[at + (i >> 2)] | ((((a >> 17) - 1024) & 0xFFFF) << (16 * (i & 3)))
+                z++
+                continue
+              }
+              if a == 0 {
+                var l = 11
+                while l <= 16 and (buf >> (cnt - l)) & ((1 << l) - 1) >= huff[dta + LIMITS + l] {
+                  l++
+                }
+                if l > 16 {
+                  bad = 2
+                  break
+                }
+                a = (huff[dta + SYMBOLS + ((((buf >> (cnt - l)) & ((1 << l) - 1)) + huff[dta + SHIFTS + l]) & 255)] << 8) | l
+              }
+              cnt -= a & 255
+              let zeros = (a >> 12) & 15
+              let bits = (a >> 8) & 15
+              if bits == 0 {
+                if zeros != 15 {
+                  break
+                }
+                z += 16
+                continue
+              }
+              z += zeros
+              if z > 63 {
+                bad = 2
+                break
+              }
+              cnt -= bits
+              let raw = (buf >> cnt) & ((1 << bits) - 1)
+              let v = raw < 1 << (bits - 1) ? raw - (1 << bits) + 1 : raw
+              let i = zigzag[z]
+              coefs[at + (i >> 2)] = coefs[at + (i >> 2)] | ((v & 0xFFFF) << (16 * (i & 3)))
+              z++
+            }
+            if bad > 0 {
+              break
+            }
+          }
+          if bad == 0 and fake > cnt {
+            bad = 1
+          }
+          if bad > 0 {
+            break
+          }
+          mx++
+        }
+
+        // ---- the whole row's samples, when it is all there
+        if windowed and bad == 0 {
+          for i in 0..f.parts.len() {
+            let c = f.parts[i]
+            let done = transform(coefs, c.coefs, c.stored_w, c.v, quant, 64 * i)
+            let at = c.samples + my * done.len()
+            for k in 0..done.len() {
+              samples[at + k] = done[k]
+            }
+          }
+          for i in 0..coefs.len() {
+            coefs[i] = 0
+          }
+        }
+        my++
+        continue
+      }
+
+      // ---- progressive
+      while mx < across {
+        if until == 0 {
+          while b.byte(p) == 0xFF and b.byte(p + 1) == 0xFF {
+            p++
+          }
+          if fake > cnt or cnt - fake > 7 or b.uint16_be(p) != 0xFFD0 + next_restart {
+            bad = 3
+            break
+          }
+          p += 2
+          next_restart = (next_restart + 1) & 7
+          until = restart
+          cnt = 0
+          fake = 0
+          run = 0
+          for k in 0..4 {
+            before[k] = 0
+          }
+        }
+        until--
+
+        for k in 0..blocks {
+          let at = base[k] + my * line[k] + mx * step[k]
+
+          // One bit more of each number there already is, and the new
+          // numbers that only show at this precision.
+          let refine = from > 0 and high > 0
+          let one = 1 << low
+          var z = from
+          while z <= to {
+            if cnt < 32 {
+              while cnt <= 48 {
+                var v1 = b.byte(p)
+                if v1 == 0xFF and b.byte(p + 1) != 0 {
+                  v1 = 0
+                  fake += 8
+                } else {
+                  p += v1 == 0xFF ? 2 : 1
+                }
+                buf = (buf << 8) | v1
+                cnt += 8
+              }
+            }
+
+            if from == 0 {
+              if high > 0 {
+                cnt--
+                coefs[at] = coefs[at] | (((buf >> cnt) & 1) << low)
+                break
+              }
+            } else if run > 0 and not refine {
+              run--
+              break
+            }
+
+            // The next code (none inside a run of finished blocks).
+            var e = 0
+            let dt = from == 0 ? dcs[k] : acs[k]
+            if run == 0 {
+              e = huff[dt + ((buf >> (cnt - 10)) & 1023)]
+              if e & 0x10000 != 0 {
+                // The code alone: without the number after it.
+                e = (e & 0xFF00) | ((e & 255) - ((e >> 8) & 15))
+              }
+              if e == 0 {
+                var l = 11
+                while l <= 16 and (buf >> (cnt - l)) & ((1 << l) - 1) >= huff[dt + LIMITS + l] {
+                  l++
+                }
+                if l > 16 {
+                  bad = 2
+                  break
+                }
+                e = (huff[dt + SYMBOLS + ((((buf >> (cnt - l)) & ((1 << l) - 1)) + huff[dt + SHIFTS + l]) & 255)] << 8) | l
+              }
+              cnt -= e & 255
+            }
+
+            if from == 0 {
+              let size = e >> 8
+              if size > 16 {
+                bad = 2
+                break
+              }
+              if size > 0 {
+                cnt -= size
+                let raw = (buf >> cnt) & ((1 << size) - 1)
+                before[who[k]] += raw < 1 << (size - 1) ? raw - (1 << size) + 1 : raw
+              }
+              coefs[at] = coefs[at] | ((before[who[k]] << low) & 0xFFFF)
+              break
+            }
+
+            var zeros = (e >> 12) & 15
+            let bits = (e >> 8) & 15
+            var fresh = 0
+            if run == 0 {
+              if bits == 0 {
+                if zeros < 15 {
+                  // This block and 2^zeros - 1 + (more bits) others end here.
+                  cnt -= zeros
+                  run = (1 << zeros) + ((buf >> cnt) & ((1 << zeros) - 1))
+                  if not refine {
+                    run--
+                    break
+                  }
+                }
+              } else if refine {
+                if bits != 1 {
+                  bad = 2
+                  break
+                }
+                cnt--
+                fresh = (buf >> cnt) & 1 == 1 ? one : -one
+              } else {
+                cnt -= bits
+                let raw = (buf >> cnt) & ((1 << bits) - 1)
+                fresh = (raw < 1 << (bits - 1) ? raw - (1 << bits) + 1 : raw) << low
+              }
+            }
+
+            if not refine {
+              z += zeros
+              if z > 63 {
+                bad = 2
+                break
+              }
+              let i = zigzag[z]
+              coefs[at + (i >> 2)] = coefs[at + (i >> 2)] | ((fresh & 0xFFFF) << (16 * (i & 3)))
+              z++
+              continue
+            }
+
+            // Refining: numbers already there take a bit each while the
+            // zeros are counted off; in a finished block, all of them do.
+            while z <= to {
+              let i = zigzag[z]
+              let w = coefs[at + (i >> 2)]
+              let shift = 16 * (i & 3)
+              let old = (((w >> shift) & 0xFFFF) ^ 0x8000) - 0x8000
+              if old != 0 {
+                if cnt < 1 {
+                  while cnt <= 48 {
+                    var v1 = b.byte(p)
+                    if v1 == 0xFF and b.byte(p + 1) != 0 {
+                      v1 = 0
+                      fake += 8
+                    } else {
+                      p += v1 == 0xFF ? 2 : 1
+                    }
+                    buf = (buf << 8) | v1
+                    cnt += 8
+                  }
+                }
+                cnt--
+                if (buf >> cnt) & 1 == 1 and (old < 0 ? -old : old) & one == 0 {
+                  let more = old < 0 ? old - one : old + one
+                  coefs[at + (i >> 2)] = (w & ((0xFFFF << shift) ^ -1)) | ((more & 0xFFFF) << shift)
+                }
+              } else if run == 0 {
+                if zeros == 0 {
+                  if fresh != 0 {
+                    coefs[at + (i >> 2)] = w | ((fresh & 0xFFFF) << shift)
+                  }
+                  z++
+                  break
+                }
+                zeros--
+              }
+              z++
+            }
+            if run > 0 {
+              run--
+              break
+            }
+          }
+          if bad > 0 {
+            break
+          }
+        }
+        if bad == 0 and fake > cnt {
+          bad = 1
+        }
+        if bad > 0 {
+          break
+        }
+        mx++
+      }
+      my++
+    }
+    if bad > 0 {
+      trouble(bad)
+    }
+  }
+  if f.progressive and p > data.len() {
+    // The end marker is ours: scans may be missing.
+    trouble(1)
+  }
+
+  if f.width == 0 {
+    return Invalid("jpeg: there is no picture in the file")
+  }
+  for i in 0..f.parts.len() {
+    if not started[i] {
+      return Invalid("jpeg: a part of the picture is missing")
+    }
+  }
+  if not windowed {
+    for i in 0..f.parts.len() {
+      let c = f.parts[i]
+      let done = transform(coefs, c.coefs, c.stored_w, c.stored_h, quant, 64 * i)
+      let at = c.samples
+      for k in 0..done.len() {
+        samples[at + k] = done[k]
+      }
+    }
+  }
+  coefs = []
+
+  image.Image(f.width, f.height, colors(f, samples, model(f, jfif, adobe)), 8)
+}
+
+/*
+  The inverse DCT of `rows` rows of `width` blocks, whose coefficients
+  start at `from`: the accurate integer method (Loeffler, Ligtenberg and
+  Moschytz, 1989), as libjpeg's jidctint does it. Gives the samples, 8 to
+  an Int: each block is 8 Ints, `width` apart.
+*/
+private fn transform(coefs: List[Int], from: Int, width: Int, rows: Int, quant: List[Int], q: Int) -> List[Int] {
+  var out = List.filled(8 * width * rows, 0)
+  var ws = List.filled(64, 0)
+
+  for n in 0..width * rows {
+    let c = from + 16 * n
+    let o = (n / width * 8) * width + n % width
+    let first = coefs[c]
+    var rest = 0
+    for k in 1..16 {
+      rest = rest | coefs[c + k]
+    }
+
+    // Only an average: the most common block in smooth areas.
+    if rest == 0 and first == first & 0xFFFF {
+      let dc = ((first ^ 0x8000) - 0x8000) * quant[q] * 4
+      let v = ((dc + 16) >> 5) + 128
+      let s = (v < 0 ? 0 : (v > 255 ? 255 : v)) *% 0x0101010101010101
+      for k in 0..8 {
+        out[o + k * width] = s
+      }
+      continue
+    }
+
+    // ---- down the columns
+    for x in 0..8 {
+      let i = c + (x >> 2)
+      let sh = 16 * (3 - (x & 3))
+      let d0 = ((coefs[i] << sh) >> 48) * quant[q + x]
+      let d1 = ((coefs[i + 2] << sh) >> 48) * quant[q + 8 + x]
+      let d2 = ((coefs[i + 4] << sh) >> 48) * quant[q + 16 + x]
+      let d3 = ((coefs[i + 6] << sh) >> 48) * quant[q + 24 + x]
+      let d4 = ((coefs[i + 8] << sh) >> 48) * quant[q + 32 + x]
+      let d5 = ((coefs[i + 10] << sh) >> 48) * quant[q + 40 + x]
+      let d6 = ((coefs[i + 12] << sh) >> 48) * quant[q + 48 + x]
+      let d7 = ((coefs[i + 14] << sh) >> 48) * quant[q + 56 + x]
+      if d1 | d2 | d3 | d4 | d5 | d6 | d7 == 0 {
+        for k in 0..8 {
+          ws[8 * k + x] = d0 * 4
+        }
+        continue
+      }
+
+      let e1 = (d2 + d6) * 4433
+      let e2 = e1 - d6 * 15137
+      let e3 = e1 + d2 * 6270
+      let e4 = (d0 + d4) * 8192
+      let e5 = (d0 - d4) * 8192
+      let a0 = e4 + e3 + 1024
+      let a3 = e4 - e3 + 1024
+      let a1 = e5 + e2 + 1024
+      let a2 = e5 - e2 + 1024
+
+      let z5 = (d7 + d3 + d5 + d1) * 9633
+      let z1 = -(d7 + d1) * 7373
+      let z2 = -(d5 + d3) * 20995
+      let z3 = z5 - (d7 + d3) * 16069
+      let z4 = z5 - (d5 + d1) * 3196
+      let b0 = d7 * 2446 + z1 + z3
+      let b1 = d5 * 16819 + z2 + z4
+      let b2 = d3 * 25172 + z2 + z3
+      let b3 = d1 * 12299 + z1 + z4
+
+      ws[x] = (a0 + b3) >> 11
+      ws[56 + x] = (a0 - b3) >> 11
+      ws[8 + x] = (a1 + b2) >> 11
+      ws[48 + x] = (a1 - b2) >> 11
+      ws[16 + x] = (a2 + b1) >> 11
+      ws[40 + x] = (a2 - b1) >> 11
+      ws[24 + x] = (a3 + b0) >> 11
+      ws[32 + x] = (a3 - b0) >> 11
+    }
+
+    // ---- along the rows
+    for y in 0..8 {
+      let i = 8 * y
+      let d0 = ws[i]
+      let d1 = ws[i + 1]
+      let d2 = ws[i + 2]
+      let d3 = ws[i + 3]
+      let d4 = ws[i + 4]
+      let d5 = ws[i + 5]
+      let d6 = ws[i + 6]
+      let d7 = ws[i + 7]
+
+      let e1 = (d2 + d6) * 4433
+      let e2 = e1 - d6 * 15137
+      let e3 = e1 + d2 * 6270
+      let e4 = (d0 + d4) * 8192 + 33685504
+      let e5 = (d0 - d4) * 8192 + 33685504
+      let a0 = e4 + e3
+      let a3 = e4 - e3
+      let a1 = e5 + e2
+      let a2 = e5 - e2
+
+      let z5 = (d7 + d3 + d5 + d1) * 9633
+      let z1 = -(d7 + d1) * 7373
+      let z2 = -(d5 + d3) * 20995
+      let z3 = z5 - (d7 + d3) * 16069
+      let z4 = z5 - (d5 + d1) * 3196
+      let b0 = d7 * 2446 + z1 + z3
+      let b1 = d5 * 16819 + z2 + z4
+      let b2 = d3 * 25172 + z2 + z3
+      let b3 = d1 * 12299 + z1 + z4
+
+      // 128 and the rounding were added with e4 and e5 above.
+      let v0 = (a0 + b3) >> 18
+      let v7 = (a0 - b3) >> 18
+      let v1 = (a1 + b2) >> 18
+      let v6 = (a1 - b2) >> 18
+      let v2 = (a2 + b1) >> 18
+      let v5 = (a2 - b1) >> 18
+      let v3 = (a3 + b0) >> 18
+      let v4 = (a3 - b0) >> 18
+      if v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7 >= 0 and v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7 < 256 {
+        out[o + y * width] = (v0 | (v1 << 8) | (v2 << 16) | (v3 << 24) | (v4 << 32) | (v5 << 40) | (v6 << 48) | (v7 << 56))
+      } else {
+        out[o + y * width] = (clamp(v0) | (clamp(v1) << 8) | (clamp(v2) << 16) | (clamp(v3) << 24)
+          | (clamp(v4) << 32) | (clamp(v5) << 40) | (clamp(v6) << 48) | (clamp(v7) << 56))
+      }
+    }
+  }
+  out
+}
+
+@inline
+private fn clamp(v: Int) -> Int {
+  v < 0 ? 0 : (v > 255 ? 255 : v)
+}
+
+// ================================================================ samples to pixels
+
+let GREY = 0
+let YCC = 1
+let RGB = 2
+
+// Four inks. In Adobe's files 255 means no ink; in the others, 0 does.
+let CMYK_ADOBE = 3
+let YCCK_ADOBE = 4
+let CMYK = 5
+
+// What the components are, by the rules every reader follows.
+private fn model(f: Picture, jfif: Bool, adobe: Int) -> Int {
+  let n = f.parts.len()
+  if n == 1 {
+    return GREY
+  }
+  if n == 4 {
+    return adobe < 0 ? CMYK : (adobe == 2 ? YCCK_ADOBE : CMYK_ADOBE)
+  }
+  let named = f.parts[0].id == 0x52 and f.parts[1].id == 0x47 and f.parts[2].id == 0x42
+  if not jfif and (adobe == 0 or (adobe < 0 and named)) {
+    return RGB
+  }
+  YCC
+}
+
+/*
+  The pixels. Each component's row is first brought to the full width in
+  `up`. Colours at half size are smoothed as libjpeg does ("fancy
+  upsampling"): 3/4 of the nearer sample and 1/4 of the farther, each way.
+*/
+private fn colors(f: Picture, samples: List[Int], kind: Int) -> List[Int] {
+  let width = f.width
+  let height = f.height
+  let hmax = f.hmax
+  let vmax = f.vmax
+  let n = f.parts.len()
+
+  // The numbers the loop needs of each component.
+  var hs = List.filled(4, 1)
+  var vs = List.filled(4, 1)
+  var start = List.filled(4, 0)
+  var stride = List.filled(4, 0)
+  var cw = List.filled(4, 0)
+  var ch = List.filled(4, 0)
+  var ways = List.filled(4, 0)
+  for i in 0..n {
+    let c = f.parts[i]
+    hs[i] = c.h
+    vs[i] = c.v
+    start[i] = c.samples
+    stride[i] = c.stored_w
+    cw[i] = (width * c.h + hmax - 1) / hmax
+    ch[i] = (height * c.v + vmax - 1) / vmax
+    let wide = hmax == 2 * c.h and cw[i] > 2
+    let tall = vmax == 2 * c.v
+    ways[i] = 4
+    if hmax == c.h and vmax == c.v {
+      ways[i] = 0
+    } else if wide and vmax == c.v {
+      ways[i] = 1
+    } else if wide and tall {
+      ways[i] = 2
+    } else if hmax == c.h and tall {
+      ways[i] = 3
+    }
+  }
+
+  let room = width + 32
+  var up = List.filled(4 * room, 0)
+  var row = List.filled(room, 0)
+  var px = List.filled(width * height, 0)
+
+  for y in 0..height {
+    for c in 0..n {
+      let way = ways[c]
+      let w = cw[c]
+      let to = c * room
+
+      if way == 0 {
+        let at = start[c] + y * stride[c]
+        for i in 0..stride[c] {
+          let v = samples[at + i]
+          for k in 0..8 {
+            if 8 * i + k < width {
+              up[to + 8 * i + k] = (v >> (8 * k)) & 255
+            }
+          }
+        }
+        continue
+      }
+      if way == 4 {
+        let at = start[c] + y * vs[c] / vmax * stride[c]
+        for x in 0..width {
+          let i = x * hs[c] / hmax
+          up[to + x] = (samples[at + (i >> 3)] >> (8 * (i & 7))) & 255
+        }
+        continue
+      }
+
+      // The nearer row and the farther one, summed: 3 to 1.
+      var near = y
+      var far = y
+      if way > 1 {
+        near = y >> 1
+        far = y & 1 == 0 ? near - 1 : near + 1
+        far = far < 0 ? 0 : (far >= ch[c] ? ch[c] - 1 : far)
+      }
+      let a = start[c] + near * stride[c]
+      let b = start[c] + far * stride[c]
+      for i in 0..(w + 7) >> 3 {
+        let v = samples[a + i]
+        let u = samples[b + i]
+        for k in 0..8 {
+          if 8 * i + k < w {
+            row[8 * i + k] = way == 1 ? (v >> (8 * k)) & 255 : 3 * ((v >> (8 * k)) & 255) + ((u >> (8 * k)) & 255)
+          }
+        }
+      }
+
+      if way == 1 {
+        up[to] = row[0]
+        up[to + 1] = (3 * row[0] + row[1] + 2) >> 2
+        for i in 1..w - 1 {
+          up[to + 2 * i] = (3 * row[i] + row[i - 1] + 1) >> 2
+          up[to + 2 * i + 1] = (3 * row[i] + row[i + 1] + 2) >> 2
+        }
+        up[to + 2 * w - 2] = (3 * row[w - 1] + row[w - 2] + 1) >> 2
+        up[to + 2 * w - 1] = row[w - 1]
+      } else if way == 2 {
+        up[to] = (4 * row[0] + 8) >> 4
+        up[to + 1] = (3 * row[0] + row[1] + 7) >> 4
+        for i in 1..w - 1 {
+          up[to + 2 * i] = (3 * row[i] + row[i - 1] + 8) >> 4
+          up[to + 2 * i + 1] = (3 * row[i] + row[i + 1] + 7) >> 4
+        }
+        up[to + 2 * w - 2] = (3 * row[w - 1] + row[w - 2] + 8) >> 4
+        up[to + 2 * w - 1] = (4 * row[w - 1] + 7) >> 4
+      } else {
+        let bias = y & 1 == 0 ? 1 : 2
+        for x in 0..width {
+          up[to + x] = (row[x] + bias) >> 2
+        }
+      }
+    }
+
+    // ---- the colours
+    let o = y * width
+    if kind == GREY {
+      for x in 0..width {
+        px[o + x] = (up[x] * 0x1010100) | 255
+      }
+      continue
+    }
+    if kind == RGB {
+      for x in 0..width {
+        px[o + x] = (up[x] << 24) | (up[room + x] << 16) | (up[2 * room + x] << 8) | 255
+      }
+      continue
+    }
+    if kind == YCC or kind == YCCK_ADOBE {
+      for x in 0..width {
+        let l = up[x]
+        let cb = up[room + x] - 128
+        let cr = up[2 * room + x] - 128
+        let r = l + ((91881 * cr + 32768) >> 16)
+        let g = l + ((-22554 * cb - 46802 * cr + 32768) >> 16)
+        let b = l + ((116130 * cb + 32768) >> 16)
+        px[o + x] = (clamp(r) << 24) | (clamp(g) << 16) | (clamp(b) << 8) | 255
+      }
+      if kind == YCC {
+        continue
+      }
+    } else {
+      let flip = kind == CMYK ? 255 : 0
+      for x in 0..width {
+        px[o + x] = ((up[x] ^ flip) << 24) | ((up[room + x] ^ flip) << 16) | ((up[2 * room + x] ^ flip) << 8) | 255
+      }
+    }
+
+    // Black ink darkens the three others.
+    let flip = kind == CMYK ? 255 : 0
+    for x in 0..width {
+      let p = px[o + x]
+      let k = (up[3 * room + x] ^ flip) * 257
+      let r = (p >> 24) * 257 * k / 0xFFFF
+      let g = ((p >> 16) & 255) * 257 * k / 0xFFFF
+      let b = ((p >> 8) & 255) * 257 * k / 0xFFFF
+      px[o + x] = ((r >> 8) << 24) | ((g >> 8) << 16) | ((b >> 8) << 8) | 255
+    }
+  }
+  px
+}

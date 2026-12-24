@@ -1,0 +1,809 @@
+/*
+  image: reading, resizing and writing pictures, in BinX.
+
+    let info = image.info(upload)?                   // cheap: the header only
+    let photo = image.decode(upload)?                // PNG, JPEG, GIF or WebP
+    let small = photo.fit(800, 600)?
+    fs.write_bytes("small.png", image.encode_png(small)?)?
+
+  Contents
+
+    settings ........ Options: the limits on hostile files
+    what a file is .. info, format
+    reading ......... decode, decode_all
+    images .......... Image, its pixels, colours
+    changing ........ crop, turn, flip, flatten, draw
+    resizing ........ resize, fit, fill and their filters
+    writing ......... encode_png, encode_jpeg
+
+  Each format has its own file: png.bx, gif.bx, jpeg.bx, webp.bx (the
+  container), vp8.bx (lossy WebP) and vp8l.bx (lossless WebP).
+
+  Reading never trusts its input: a damaged file fails with Invalid, and
+  the size in its header is checked against the limits before any memory
+  is taken for it.
+*/
+
+import gif
+import jpeg
+import math
+import png
+import webp
+
+// ================================================================ settings
+
+/*
+  Settings for reading. The defaults suit files from outside: anything
+  over a limit fails with Invalid before its pixels take memory.
+
+    let o = image.Options(max_pixels: 4_000_000)
+    let logo = image.decode_with(upload, o)?
+*/
+type Options {
+  // The file's size, in bytes (50 MB).
+  max_bytes: Int = 52_428_800
+
+  // Width times height; for an animation, all its frames together. A
+  // pixel takes 8 bytes of memory once decoded.
+  max_pixels: Int = 50_000_000
+
+  // The frames read from an animation.
+  max_frames: Int = 1_000
+
+  // Turn a photo the way its camera held it (JPEG's EXIF orientation), as
+  // browsers do. `info` then gives the turned size too.
+  orient: Bool = true
+
+  // Keep 16 bits per colour for the PNG files that have them.
+  deep: Bool = false
+}
+
+// ================================================================ what a file is
+
+// What a file's header says.
+type Info {
+  // "png", "jpeg", "gif" or "webp".
+  format: String
+  width: Int
+  height: Int
+
+  // How the camera was held, 1 to 8 (EXIF): 1 is upright.
+  orientation: Int = 1
+
+  // The type for a Content-Type header: "image/png".
+  fn mime(self) -> String {
+    "image/{self.format}"
+  }
+}
+
+// The format, from the first bytes, whatever the file is called: "png",
+// "jpeg", "gif" or "webp"; none for anything else.
+fn format(data: Bytes) -> String? {
+  if png.is_png(data) {
+    return "png"
+  }
+  if jpeg.is_jpeg(data) {
+    return "jpeg"
+  }
+  if gif.is_gif(data) {
+    return "gif"
+  }
+  if webp.is_webp(data) {
+    return "webp"
+  }
+  none
+}
+
+// The format and size, without decoding: a few microseconds however big
+// the picture is. Fails with Invalid when it isn't an image this package
+// reads. It doesn't promise that the rest of the file is sound.
+fn info(data: Bytes) -> Info! {
+  info_with(data, Options())
+}
+
+fn info_with(data: Bytes, o: Options) -> Info! {
+  match format(data) ?? "" {
+    "png" -> {
+      let h = png.header(data)
+      Info("png", h.width, h.height, 1)
+    }
+    "jpeg" -> {
+      let h = jpeg.header(data)
+      let turned = o.orient and h.orientation > 4
+      Info("jpeg", turned ? h.height : h.width, turned ? h.width : h.height, h.orientation)
+    }
+    "gif" -> {
+      let h = gif.header(data)
+      Info("gif", h.width, h.height, 1)
+    }
+    "webp" -> {
+      let h = webp.header(data)
+      Info("webp", h.width, h.height, 1)
+    }
+    _ -> Invalid("image: not a PNG, JPEG, GIF or WebP file")
+  }
+}
+
+// ================================================================ reading
+
+// The picture in a file: PNG, JPEG, GIF or WebP, recognised by its
+// contents. Of an animation, the first frame. Fails with Invalid when the
+// file is damaged, isn't an image, or is over the limits of `Options`.
+fn decode(data: Bytes) -> Image! {
+  decode_with(data, Options())
+}
+
+// `decode` with settings.
+fn decode_with(data: Bytes, o: Options) -> Image! {
+  let i = checked(data, o)
+  match i.format {
+    "png" -> png.decode(data, o.deep)
+    "jpeg" -> {
+      let m = jpeg.decode(data)
+      o.orient ? m.oriented(i.orientation) : m
+    }
+    "gif" -> gif.decode(data, o, true).frames[0].image
+    _ -> webp.decode(data, o, true).frames[0].image
+  }
+}
+
+// One picture of an animation, whole (what a viewer shows at that moment).
+type Frame {
+  image: Image
+
+  // How long it stays, in milliseconds.
+  delay: Int
+}
+
+type Animation {
+  frames: List[Frame]
+
+  // How many times it plays; 0 is for ever.
+  plays: Int
+}
+
+// Every frame of a GIF or WebP animation. Other images give one frame.
+fn decode_all(data: Bytes) -> Animation! {
+  decode_all_with(data, Options())
+}
+
+fn decode_all_with(data: Bytes, o: Options) -> Animation! {
+  let i = checked(data, o)
+  match i.format {
+    "gif" -> gif.decode(data, o, false)
+    "webp" -> webp.decode(data, o, false)
+    _ -> {
+      let m = decode_with(data, o)
+      Animation([Frame(m, 0)], 1)
+    }
+  }
+}
+
+private fn checked(data: Bytes, o: Options) -> Info! {
+  if data.len() > o.max_bytes {
+    return Invalid("image: the file has {data.len()} bytes; the limit is {o.max_bytes}", {"too_large": "yes"})
+  }
+  let i = info_with(data, o)
+  check_pixels(i.width, i.height, 0, o)
+  i
+}
+
+// Fails when `w` x `h` more pixels go over the limit.
+fn check_pixels(w: Int, h: Int, before: Int, o: Options) -> ! {
+  if w * h + before > o.max_pixels {
+    return Invalid("image: {w} x {h} is too big: the limit is {o.max_pixels} pixels", {"too_large": "yes"})
+  }
+}
+
+// ================================================================ images
+
+// A colour: each part from 0 to 255 (to 65535 in an image of depth 16).
+// `a` is how opaque it is: 0 can't be seen, 255 hides what is behind.
+type Color {
+  r: Int
+  g: Int
+  b: Int
+  a: Int = 255
+}
+
+// An opaque colour.
+fn rgb(r: Int, g: Int, b: Int) -> Color {
+  Color(r, g, b, 255)
+}
+
+// A colour as an image's pixel (of depth 8): 0xRRGGBBAA.
+fn pixel(c: Color) -> Int {
+  ((c.r & 255) << 24) | ((c.g & 255) << 16) | ((c.b & 255) << 8) | (c.a & 255)
+}
+
+/*
+  A picture: its pixels row by row from the top, each one number,
+  0xRRGGBBAA (red, green, blue, and how opaque it is). The pixel at x, y
+  is `pixels[y * width + x]`, and changing one is
+
+    var m = photo
+    m.pixels[y * m.width + x] = image.pixel(image.rgb(255, 0, 0))
+
+  The colours aren't multiplied by the opacity. With `depth` 16 (only from
+  a 16-bit PNG read with `deep`), a pixel is 0xRRRRGGGGBBBBAAAA.
+*/
+type Image {
+  width: Int
+  height: Int
+  pixels: List[Int]
+  depth: Int = 8
+
+  // The colour at x, y. Stops the program outside the image.
+  fn at(self, x: Int, y: Int) -> Color {
+    if x < 0 or x >= self.width or y < 0 or y >= self.height {
+      panic("image: there is no pixel at {x}, {y} in an image of {self.width} x {self.height}")
+    }
+    let p = self.pixels[y * self.width + x]
+    if self.depth == 16 {
+      return Color((p >> 48) & 0xFFFF, (p >> 32) & 0xFFFF, (p >> 16) & 0xFFFF, p & 0xFFFF)
+    }
+    Color((p >> 24) & 255, (p >> 16) & 255, (p >> 8) & 255, p & 255)
+  }
+
+  // Whether no pixel lets anything through.
+  fn is_opaque(self) -> Bool {
+    let full = self.depth == 16 ? 0xFFFF : 0xFF
+    var all = full
+    for p in self.pixels {
+      all = all & p
+    }
+    all == full
+  }
+
+  // The pixels as bytes: red, green, blue, opacity, 4 per pixel.
+  fn rgba(self) -> Bytes {
+    let px = self.to_8_bits().pixels
+    let batch = 65536
+    var parts: List[Bytes] = []
+    var from = 0
+    while from < px.len() {
+      let n = from + batch < px.len() ? batch : px.len() - from
+      var out = List.filled(4 * n, 0)
+      for i in 0..n {
+        let p = px[from + i]
+        out[4 * i] = (p >> 24) & 255
+        out[4 * i + 1] = (p >> 16) & 255
+        out[4 * i + 2] = (p >> 8) & 255
+        out[4 * i + 3] = p & 255
+      }
+      parts.push(png.bytes(out))
+      from += n
+    }
+    png.join(parts)
+  }
+
+  // ================================================================ changing
+
+  // The part of `w` x `h` pixels whose top left corner is at x, y. Fails
+  // with Invalid when it isn't all inside the image.
+  fn crop(self, x: Int, y: Int, w: Int, h: Int) -> Image! {
+    if w < 1 or h < 1 or x < 0 or y < 0 or w > self.width - x or h > self.height - y {
+      return Invalid("image: can't take {w} x {h} at {x}, {y} out of {self.width} x {self.height}")
+    }
+    let px = self.pixels
+    let width = self.width
+    var out = List.filled(w * h, 0)
+    for j in 0..h {
+      for i in 0..w {
+        out[j * w + i] = px[(y + j) * width + x + i]
+      }
+    }
+    Image(w, h, out, self.depth)
+  }
+
+  // Turned a quarter to the right.
+  fn rotate_right(self) -> Image {
+    self.oriented(6)
+  }
+
+  // Turned a quarter to the left.
+  fn rotate_left(self) -> Image {
+    self.oriented(8)
+  }
+
+  // Turned upside down.
+  fn rotate_half(self) -> Image {
+    self.oriented(3)
+  }
+
+  // Left and right swapped, as in a mirror.
+  fn flip_horizontal(self) -> Image {
+    self.oriented(2)
+  }
+
+  // Top and bottom swapped.
+  fn flip_vertical(self) -> Image {
+    self.oriented(4)
+  }
+
+  // A photo whose EXIF orientation is `o` (1 to 8), upright. Any other
+  // number leaves it as it is. `decode` already does this.
+  fn oriented(self, o: Int) -> Image {
+    if o < 2 or o > 8 {
+      return self
+    }
+    let px = self.pixels
+    let sw = self.width
+    let sh = self.height
+    let w = o > 4 ? sh : sw
+    let h = o > 4 ? sw : sh
+
+    // Where the first pixel comes from, and the steps to the next one on
+    // the right and below.
+    let right = match o {
+      2 -> -1
+      3 -> -1
+      4 -> 1
+      5 -> sw
+      6 -> -sw
+      7 -> -sw
+      _ -> sw
+    }
+    let down = match o {
+      2 -> sw
+      3 -> -sw
+      4 -> -sw
+      5 -> 1
+      6 -> 1
+      7 -> -1
+      _ -> -1
+    }
+    let first = (right < 0 ? -right * (w - 1) : 0) + (down < 0 ? -down * (h - 1) : 0)
+
+    var out = List.filled(w * h, 0)
+    for y in 0..h {
+      for x in 0..w {
+        out[y * w + x] = px[first + y * down + x * right]
+      }
+    }
+    Image(w, h, out, self.depth)
+  }
+
+  // On a plain background: what a format without transparency (JPEG)
+  // needs. The colour's own opacity isn't used.
+  fn flatten(self, back: Color) -> Image {
+    let m = self.to_8_bits()
+    let under = filled(m.width, m.height, rgb(back.r, back.g, back.b))
+    under.draw(m, 0, 0)
+  }
+
+  // With `top` laid over it, its top left corner at x, y (which may be
+  // outside: only what falls inside is drawn). Both as 8 bits a colour.
+  fn draw(self, top: Image, x: Int, y: Int) -> Image {
+    let below = self.to_8_bits()
+    let above = top.to_8_bits()
+    let px = draw_over(below.pixels, below.width, below.height, above.pixels, above.width, above.height, x, y)
+    Image(below.width, below.height, px, 8)
+  }
+
+  // The same image with 8 bits a colour.
+  fn to_8_bits(self) -> Image {
+    if self.depth != 16 {
+      return self
+    }
+    let px = self.pixels
+    var out = List.filled(px.len(), 0)
+    for i in 0..px.len() {
+      let p = px[i]
+      out[i] = (((p >> 56) & 255) << 24) | (((p >> 40) & 255) << 16) | (((p >> 24) & 255) << 8) | ((p >> 8) & 255)
+    }
+    Image(self.width, self.height, out, 8)
+  }
+
+  // ================================================================ resizing
+
+  // At exactly `w` x `h`, whatever its proportions.
+  fn resize(self, w: Int, h: Int) -> Image! {
+    self.resize_with(w, h, CatmullRom)
+  }
+
+  fn resize_with(self, w: Int, h: Int, filter: Filter) -> Image! {
+    scaled(self, Box4(0, 0, self.width, self.height), w, h, filter)
+  }
+
+  // As big as fits in `w` x `h` with its proportions kept. An image that
+  // already fits is left as it is.
+  fn fit(self, w: Int, h: Int) -> Image! {
+    self.fit_with(w, h, CatmullRom)
+  }
+
+  fn fit_with(self, w: Int, h: Int, filter: Filter) -> Image! {
+    check_target(w, h)
+    if self.width <= w and self.height <= h {
+      return self
+    }
+
+    // Which side is the tight one? Then the other, rounded, at least 1.
+    var nw = w
+    var nh = h
+    if self.width * h > self.height * w {
+      nh = (2 * self.height * w + self.width) / (2 * self.width)
+    } else {
+      nw = (2 * self.width * h + self.height) / (2 * self.height)
+    }
+    self.resize_with(nw < 1 ? 1 : nw, nh < 1 ? 1 : nh, filter)
+  }
+
+  // Exactly `w` x `h`, its proportions kept: what sticks out is cut off
+  // equally on both sides.
+  fn fill(self, w: Int, h: Int) -> Image! {
+    self.fill_with(w, h, CatmullRom, 50, 50)
+  }
+
+  // `fill`, choosing the part to keep: `x` and `y` from 0 (left, top) over
+  // 50 (the middle) to 100 (right, bottom).
+  fn fill_with(self, w: Int, h: Int, filter: Filter, x: Int, y: Int) -> Image! {
+    check_target(w, h)
+    if x < 0 or x > 100 or y < 0 or y > 100 {
+      return Invalid("image: the part to keep goes from 0 to 100, not {x}, {y}")
+    }
+    var cw = self.width
+    var ch = self.height
+    if self.width * h > self.height * w {
+      cw = (2 * self.height * w + h) / (2 * h)
+      cw = cw < 1 ? 1 : cw
+    } else {
+      ch = (2 * self.width * h + w) / (2 * w)
+      ch = ch < 1 ? 1 : ch
+    }
+    scaled(self, Box4((self.width - cw) * x / 100, (self.height - ch) * y / 100, cw, ch), w, h, filter)
+  }
+}
+
+// A new image, all of one colour.
+fn filled(width: Int, height: Int, c: Color) -> Image {
+  Image(width, height, List.filled(width * height, pixel(c)), 8)
+}
+
+// An image from its bytes: red, green, blue, opacity, 4 per pixel. Fails
+// with Invalid when there aren't exactly width x height x 4 of them.
+fn from_rgba(width: Int, height: Int, data: Bytes) -> Image! {
+  if width < 1 or height < 1 or data.len() % 4 != 0 or data.len() / 4 / width != height or data.len() / 4 % width != 0 {
+    return Invalid("image: {data.len()} bytes aren't the pixels of {width} x {height}")
+  }
+  var px = List.filled(width * height, 0)
+  for i in 0..px.len() {
+    px[i] = data.uint32_be(4 * i)
+  }
+  Image(width, height, px, 8)
+}
+
+// One image over another, x and y the top one's place. For colours that
+// aren't multiplied by their opacity, the result's opacity is
+// a + b (1 - a), and its colour the two weighted by their shares of it.
+private fn draw_over(below: List[Int], w: Int, h: Int, above: List[Int], tw: Int, th: Int, x: Int, y: Int) -> List[Int] {
+  var out = List.filled(w * h, 0)
+  for i in 0..w * h {
+    out[i] = below[i]
+  }
+  let x0 = x < 0 ? -x : 0
+  let y0 = y < 0 ? -y : 0
+  let x1 = x + tw > w ? w - x : tw
+  let y1 = y + th > h ? h - y : th
+  for j in y0..y1 {
+    for i in x0..x1 {
+      let t = above[j * tw + i]
+      let a = t & 255
+      let at = (y + j) * w + x + i
+      if a == 255 {
+        out[at] = t
+      } else if a > 0 {
+        let u = out[at]
+        let ub = (u & 255) * (255 - a)
+        let all = 255 * a + ub
+        let r = (((t >> 24) & 255) * 255 * a + ((u >> 24) & 255) * ub + all / 2) / all
+        let g = (((t >> 16) & 255) * 255 * a + ((u >> 16) & 255) * ub + all / 2) / all
+        let b = (((t >> 8) & 255) * 255 * a + ((u >> 8) & 255) * ub + all / 2) / all
+        out[at] = (r << 24) | (g << 16) | (b << 8) | ((all + 127) / 255)
+      }
+    }
+  }
+  out
+}
+
+// ================================================================ resizing
+
+/*
+  How a new pixel is made from the old ones near it:
+
+    Nearest ........ the closest one: hard edges, for pixel art
+    Box ............ the average of those it covers: fast, a little soft
+    Bilinear ....... weights falling in a straight line: soft
+    CatmullRom ..... sharp and natural: the default
+    Lanczos ........ the sharpest, with faint rings around hard edges
+
+  All but Nearest look at every old pixel a new one covers, so shrinking
+  never skips any.
+*/
+enum Filter {
+  Nearest
+  Box
+  Bilinear
+  CatmullRom
+  Lanczos
+}
+
+// A part of an image.
+type Box4 {
+  x: Int
+  y: Int
+  w: Int
+  h: Int
+}
+
+// The most pixels `resize` makes: 268 million (2 GB of memory).
+let MAX_TARGET = 268_435_456
+
+private fn check_target(w: Int, h: Int) -> ! {
+  if w < 1 or h < 1 or w > MAX_TARGET or h > MAX_TARGET or w * h > MAX_TARGET {
+    return Invalid("image: can't resize to {w} x {h}")
+  }
+}
+
+private fn radius(f: Filter) -> Float {
+  match f {
+    Nearest -> 0.5
+    Box -> 0.5
+    Bilinear -> 1.0
+    CatmullRom -> 2.0
+    Lanczos -> 3.0
+  }
+}
+
+private fn weight(f: Filter, distance: Float) -> Float {
+  let x = distance.abs()
+  match f {
+    Bilinear -> x < 1.0 ? 1.0 - x : 0.0
+    CatmullRom -> {
+      if x < 1.0 {
+        return (1.5 * x - 2.5) * x * x + 1.0
+      }
+      x < 2.0 ? ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0 : 0.0
+    }
+    Lanczos -> {
+      if x < 1e-9 {
+        return 1.0
+      }
+      let p = x * math.pi()
+      x < 3.0 ? 3.0 * math.sin(p) * math.sin(p / 3.0) / (p * p) : 0.0
+    }
+    _ -> x <= 0.5 ? 1.0 : 0.0
+  }
+}
+
+// The old pixels each new one is made of, along one side.
+type Taps {
+  // At most this many each.
+  most: Int
+
+  // For new pixel i: the first old one and how many, at 2 i and 2 i + 1.
+  spans: List[Int]
+
+  // Their weights, from i * most; together they make 8192.
+  weights: List[Int]
+}
+
+private fn taps(from: Int, to: Int, f: Filter) -> Taps {
+  let scale = from.to_float() / to.to_float()
+  let wide = scale > 1.0 ? scale : 1.0
+  let reach = radius(f) * wide
+  let most = min_int(from, whole(reach.ceil()) * 2 + 1)
+  var spans = List.filled(2 * to, 0)
+  var weights = List.filled(most * to, 0)
+  var near = List.filled(most, 0.0)
+  let nearest = match f {
+    Nearest -> true
+    _ -> false
+  }
+
+  for i in 0..to {
+    let center = (i.to_float() + 0.5) * scale
+    if nearest {
+      spans[2 * i] = min_int(whole(center.floor()), from - 1)
+      spans[2 * i + 1] = 1
+      weights[i * most] = 8192
+      continue
+    }
+
+    // Pixels past an edge count as the one at the edge.
+    let first = whole((center - reach).ceil())
+    let last = whole((center + reach).floor())
+    let lo = first < 0 ? 0 : min_int(first, from - 1)
+    let hi = last > from ? from : (last <= lo ? lo + 1 : last)
+    for k in 0..most {
+      near[k] = 0.0
+    }
+    var sum = 0.0
+    for j in first..last + 1 {
+      let v = weight(f, (j.to_float() + 0.5 - center) / wide)
+      let at = j < lo ? lo : (j >= hi ? hi - 1 : j)
+      near[at - lo] = near[at - lo] + v
+      sum += v
+    }
+
+    // Rounded, then the biggest one takes what is missing to 8192.
+    var total = 0
+    var big = 0
+    for k in 0..hi - lo {
+      let v = whole((near[k] / sum * 8192.0).round())
+      weights[i * most + k] = v
+      total += v
+      if v > weights[i * most + big] {
+        big = k
+      }
+    }
+    weights[i * most + big] += 8192 - total
+    spans[2 * i] = lo
+    spans[2 * i + 1] = hi - lo
+  }
+  Taps(most, spans, weights)
+}
+
+private fn min_int(a: Int, b: Int) -> Int {
+  a < b ? a : b
+}
+
+private fn whole(x: Float) -> Int {
+  x.to_int() ?? 0
+}
+
+/*
+  The part `part` of an image at a new size: across first, then down,
+  keeping only the rows the next new row needs.
+
+  Colours are multiplied by their opacity on the way in and divided on the
+  way out, so that what can't be seen never colours an edge. Each is 16
+  bits wide, and two travel in one Int (red and blue, green and opacity):
+  half the multiplications, and no less exact.
+*/
+private fn scaled(m: Image, part: Box4, w: Int, h: Int, f: Filter) -> Image! {
+  check_target(w, h)
+  if part.w == w and part.h == h {
+    return m.crop(part.x, part.y, w, h)
+  }
+  let px = m.pixels
+  let deep = m.depth == 16
+  let across = taps(part.w, w, f)
+  let down = taps(part.h, h, f)
+  let xspans = across.spans
+  let xweights = across.weights
+  let xmost = across.most
+  let yspans = down.spans
+  let yweights = down.weights
+  let ymost = down.most
+
+  let half = 4096
+  let low = 0xFFFFFFFF
+  var source = List.filled(2 * part.w, 0)
+  var ring = List.filled(2 * w * ymost, 0)
+  var sums = List.filled(2 * w, 0)
+  var out = List.filled(w * h, 0)
+  var ready = yspans[0]
+
+  for y in 0..h {
+    let first = yspans[2 * y]
+    let count = yspans[2 * y + 1]
+    if ready < first {
+      ready = first
+    }
+
+    // ---- the old rows this one needs, at their new width
+    while ready < first + count {
+      let from = (part.y + ready) * m.width + part.x
+      if deep {
+        for x in 0..part.w {
+          let p = px[from + x]
+          let a = p & 0xFFFF
+          let r = ((p >> 48) & 0xFFFF) * a / 0xFFFF
+          let g = ((p >> 32) & 0xFFFF) * a / 0xFFFF
+          let b = ((p >> 16) & 0xFFFF) * a / 0xFFFF
+          source[2 * x] = (r << 32) | b
+          source[2 * x + 1] = (g << 32) | a
+        }
+      } else {
+        for x in 0..part.w {
+          let p = px[from + x]
+          let a = p & 255
+          if a == 255 {
+            source[2 * x] = ((((p >> 24) & 255) << 32) | ((p >> 8) & 255)) * 257
+            source[2 * x + 1] = ((((p >> 16) & 255) << 32) | 255) * 257
+          } else {
+            let k = a * 257
+            let r = ((p >> 24) & 255) * k / 255
+            let g = ((p >> 16) & 255) * k / 255
+            let b = ((p >> 8) & 255) * k / 255
+            source[2 * x] = (r << 32) | b
+            source[2 * x + 1] = (g << 32) | k
+          }
+        }
+      }
+
+      let row = ready % ymost * 2 * w
+      for x in 0..w {
+        let s = xspans[2 * x]
+        let n = xspans[2 * x + 1]
+        let t = x * xmost
+        var rb = 0
+        var ga = 0
+        for k in 0..n {
+          let v = xweights[t + k]
+          rb += source[2 * (s + k)] * v
+          ga += source[2 * (s + k) + 1] * v
+        }
+
+        // Each half back to 16 bits; the lower one may be negative.
+        let b = ((rb & low) ^ 0x80000000) - 0x80000000
+        let a = ((ga & low) ^ 0x80000000) - 0x80000000
+        ring[row + 2 * x] = ((((rb - b) >> 32) + half) >> 13) * 0x100000000 + ((b + half) >> 13)
+        ring[row + 2 * x + 1] = ((((ga - a) >> 32) + half) >> 13) * 0x100000000 + ((a + half) >> 13)
+      }
+      ready++
+    }
+
+    // ---- the new row
+    for x in 0..2 * w {
+      sums[x] = 0
+    }
+    for k in 0..count {
+      let v = yweights[y * ymost + k]
+      let row = (first + k) % ymost * 2 * w
+      for x in 0..2 * w {
+        sums[x] += ring[row + x] * v
+      }
+    }
+    for x in 0..w {
+      let rb = sums[2 * x]
+      let ga = sums[2 * x + 1]
+      let b0 = ((rb & low) ^ 0x80000000) - 0x80000000
+      let a0 = ((ga & low) ^ 0x80000000) - 0x80000000
+      let r1 = (((rb - b0) >> 32) + half) >> 13
+      let g1 = (((ga - a0) >> 32) + half) >> 13
+      let b1 = (b0 + half) >> 13
+      let a1 = (a0 + half) >> 13
+
+      // Sharp filters overshoot: back between 0 and the opacity.
+      let a = a1 < 0 ? 0 : (a1 > 0xFFFF ? 0xFFFF : a1)
+      let r = r1 < 0 ? 0 : (r1 > a ? a : r1)
+      let g = g1 < 0 ? 0 : (g1 > a ? a : g1)
+      let b = b1 < 0 ? 0 : (b1 > a ? a : b1)
+      if deep {
+        if a > 0 {
+          let e = a / 2
+          out[y * w + x] = ((r * 0xFFFF + e) / a << 48) | ((g * 0xFFFF + e) / a << 32) | ((b * 0xFFFF + e) / a << 16) | a
+        }
+      } else if a == 0xFFFF {
+        out[y * w + x] = (((r + 128) / 257) << 24) | (((g + 128) / 257) << 16) | (((b + 128) / 257) << 8) | 255
+      } else if a >= 129 {
+        let e = a / 2
+        out[y * w + x] = (((r * 255 + e) / a) << 24) | (((g * 255 + e) / a) << 16) | (((b * 255 + e) / a) << 8) | ((a + 128) / 257)
+      }
+    }
+  }
+  Image(w, h, out, m.depth)
+}
+
+// ================================================================ writing
+
+// The image as a PNG file: nothing is lost. Written as grey, with a
+// palette, or without opacity when that holds it exactly and is smaller.
+// Fails with Invalid when `pixels` doesn't have width x height items.
+fn encode_png(m: Image) -> Bytes! {
+  encode_png_with(m, 6)
+}
+
+// `encode_png` at a compression level from 0 (none, fastest) to 9 (smallest).
+fn encode_png_with(m: Image, level: Int) -> Bytes! {
+  check_image(m)
+  png.encode(m, level)
+}
+
+private fn check_image(m: Image) -> ! {
+  if m.width < 1 or m.height < 1 or (m.depth != 8 and m.depth != 16) or m.pixels.len() != m.width * m.height {
+    return Invalid("image: {m.pixels.len()} pixels of depth {m.depth} aren't an image of {m.width} x {m.height}")
+  }
+}
