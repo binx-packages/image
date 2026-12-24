@@ -1,0 +1,100 @@
+/*
+  Benchmarks: `binx bench` (and `binx bench --unchecked` for the tuned
+  build), on a picture of 2000 x 1500 pixels in each format; run
+  bench/make.sh first to make the files. bench/go does the same in Go.
+  Reading the file is part of each call: `read only` times that alone.
+*/
+
+import fs
+import image
+
+private fn file(name: String) -> Bytes {
+  fs.read_bytes("bench/data/{name}") catch {
+    panic("run bench/make.sh first")
+  }
+}
+
+private fn decoded(name: String) -> Int {
+  let m = image.decode(file(name)) catch e {
+    panic(e.message)
+  }
+  m.pixels[m.pixels.len() / 2]
+}
+
+// A picture to change or write, without a file: about 700 x 500.
+private fn drawn() -> image.Image {
+  var px = List.filled(700 * 500, 0)
+  for i in 0..px.len() {
+    let x = i % 700
+    let y = i / 700
+    px[i] = ((x / 3 & 255) << 24) | ((y / 2 & 255) << 16) | (((x * y >> 9) & 255) << 8) | 255
+  }
+  image.Image(700, 500, px, 8)
+}
+
+fn bench_read_only() -> Int {
+  file("photo.png").len()
+}
+
+fn bench_info_jpeg() -> Int {
+  let i = image.info(file("photo.jpg")) catch {
+    panic("not read")
+  }
+  i.width
+}
+
+fn bench_decode_png() -> Int {
+  decoded("photo.png")
+}
+
+fn bench_decode_jpeg() -> Int {
+  decoded("photo.jpg")
+}
+
+fn bench_decode_jpeg_progressive() -> Int {
+  decoded("progressive.jpg")
+}
+
+fn bench_decode_gif() -> Int {
+  decoded("photo.gif")
+}
+
+fn bench_decode_webp_lossy() -> Int {
+  decoded("lossy.webp")
+}
+
+fn bench_decode_webp_lossless() -> Int {
+  decoded("lossless.webp")
+}
+
+fn bench_draw_only() -> Int {
+  drawn().pixels[9]
+}
+
+fn bench_resize_catmull_rom() -> Int {
+  let m = drawn().resize(200, 143) catch {
+    panic("not resized")
+  }
+  m.pixels[9]
+}
+
+fn bench_resize_bilinear() -> Int {
+  let m = drawn().resize_with(200, 143, image.Bilinear) catch {
+    panic("not resized")
+  }
+  m.pixels[9]
+}
+
+fn bench_encode_png() -> Int {
+  let b = image.encode_png(drawn()) catch {
+    panic("not written")
+  }
+  b.len()
+}
+
+fn bench_encode_jpeg() -> Int {
+  let b = image.encode_jpeg(drawn(), 85) catch {
+    panic("not written")
+  }
+  b.len()
+}

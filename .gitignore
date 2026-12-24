@@ -1,3 +1,4 @@
 testdata/webp-vectors/
 testdata/tmp/
 bench/data/
+.DS_Store
