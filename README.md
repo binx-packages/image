@@ -79,7 +79,7 @@ An error that comes from a limit has a field that says so, to answer 413 rather 
 let o = image.Options(max_bytes: 200_000, max_pixels: 2000 * 2000)
 let logo = image.decode_with(upload, o) catch e {
   // e.message: "image: 6000 x 4000 is too big: the limit is 4000000 pixels"
-  let status = e.fields["too_large"] == none ? 400 : 413
+  let status = (e.fields["too_large"] ?? "") == "yes" ? 413 : 400
   ...
 }
 ```
