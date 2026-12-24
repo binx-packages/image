@@ -1,0 +1,760 @@
+/*
+  vp8l: lossless WebP (the "WebP Lossless Bitstream Specification").
+
+  Every part of the format: the four transforms, the colour cache, groups
+  of Huffman codes chosen by tile, and distances given as neighbours in
+  two dimensions. The same stream, without its header, holds the opacity
+  of a lossy picture (`alpha`).
+
+  Pixels here are 0xAARRGGBB, as the format thinks of them; they are
+  turned into the package's 0xRRGGBBAA at the end.
+*/
+
+import png
+
+type Header {
+  width: Int
+  height: Int
+}
+
+fn header(b: Bytes, at: Int, end: Int) -> Header! {
+  if at + 5 > end {
+    return Invalid("webp: the picture's data is cut short")
+  }
+  if b.byte(at) != 0x2F {
+    return Invalid("webp: the picture's data doesn't start as lossless WebP")
+  }
+  let bits = b.uint32_le(at + 1)
+  if bits >> 29 != 0 {
+    return Invalid("webp: an unknown version of lossless WebP")
+  }
+  Header((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+}
+
+// Zeros after the data, so that eight bytes can always be read.
+private fn padded(b: Bytes, at: Int, end: Int) -> Bytes {
+  b.slice(at, end) + png.bytes(List.filled(16, 0))
+}
+
+// The picture's pixels, 0xRRGGBBAA.
+fn decode(b: Bytes, at: Int, end: Int) -> List[Int]! {
+  let h = header(b, at, end)
+  var px = stream(padded(b, at + 5, end), 8 * (end - at - 5), h.width, h.height)
+  for i in 0..px.len() {
+    px[i] = ((px[i] & 0xFFFFFF) << 8) | (px[i] >> 24)
+  }
+  px
+}
+
+// The opacity (0 to 255) of each pixel of a lossy picture: the greens.
+fn alpha(b: Bytes, at: Int, end: Int, width: Int, height: Int) -> List[Int]! {
+  var px = stream(padded(b, at, end), 8 * (end - at), width, height)
+  for i in 0..px.len() {
+    px[i] = (px[i] >> 8) & 255
+  }
+  px
+}
+
+private fn trouble(n: Int) -> ! {
+  let why = match n {
+    1 -> "the picture's data is cut short"
+    2 -> "the picture's data is damaged"
+    3 -> "a Huffman code isn't valid"
+    _ -> "the picture has too many Huffman codes"
+  }
+  return Invalid("webp: {why}")
+}
+
+// A transform the encoder applied: what to undo, and its small image.
+type Transform {
+  kind: Int
+  bits: Int
+  data: List[Int]
+
+  // The width before it, for the one that packs several pixels in one.
+  width: Int
+}
+
+let PREDICT = 0
+let CROSS_COLOR = 1
+let SUBTRACT_GREEN = 2
+let PALETTE = 3
+
+// `n` bits (24 at most) from bit `bp` on.
+private fn bits_at(z: Bytes, bp: Int, n: Int) -> Int {
+  (z.uint32_le(bp >> 3) >> (bp & 7)) & ((1 << n) - 1)
+}
+
+// The size of an image cut in tiles of 2^bits.
+private fn tiles(n: Int, bits: Int) -> Int {
+  (n + (1 << bits) - 1) >> bits
+}
+
+// ================================================================ the stream
+
+// The transforms, the pixels, and the transforms undone.
+private fn stream(z: Bytes, end: Int, width: Int, height: Int) -> List[Int]! {
+  var bp = 0
+  var done: List[Transform] = []
+  var seen = 0
+  var w = width
+
+  while bits_at(z, bp, 1) == 1 {
+    let kind = bits_at(z, bp + 1, 2)
+    bp += 3
+    if seen & (1 << kind) != 0 {
+      trouble(2)
+    }
+    seen = seen | (1 << kind)
+    if bp > end {
+      trouble(1)
+    }
+
+    if kind == PREDICT or kind == CROSS_COLOR {
+      let bits = bits_at(z, bp, 3) + 2
+      let small = coded(z, bp + 3, end, tiles(w, bits), tiles(height, bits), false)
+      bp = small[small.len() - 1]
+      done.push(Transform(kind, bits, small, w))
+    } else if kind == SUBTRACT_GREEN {
+      done.push(Transform(kind, 0, [], w))
+    } else {
+      // The colours, each sent as a difference from the one before.
+      let n = bits_at(z, bp, 8) + 1
+      let small = coded(z, bp + 8, end, n, 1, false)
+      bp = small[n]
+      let bits = n <= 2 ? 3 : (n <= 4 ? 2 : (n <= 16 ? 1 : 0))
+      var colors = List.filled(256, 0)
+      var c = 0
+      for i in 0..n {
+        c = add(c, small[i])
+        colors[i] = c
+      }
+      done.push(Transform(kind, bits, colors, w))
+      w = tiles(w, bits)
+    }
+  }
+
+  var px = coded(z, bp + 1, end, w, height, true)
+  for i in 0..done.len() {
+    let t = done[done.len() - 1 - i]
+    px = undo(t, px, height)
+  }
+
+  // Only the pixels: `coded` leaves its last bit after them.
+  var out = List.filled(width * height, 0)
+  for i in 0..out.len() {
+    out[i] = px[i]
+  }
+  out
+}
+
+// Two pixels added part by part, each modulo 256.
+@inline
+private fn add(a: Int, b: Int) -> Int {
+  (((a & 0xFF00FF00) + (b & 0xFF00FF00)) & 0xFF00FF00) | (((a & 0xFF00FF) + (b & 0xFF00FF)) & 0xFF00FF)
+}
+
+// Two pixels averaged part by part, rounded down.
+@inline
+private fn average(a: Int, b: Int) -> Int {
+  (((a ^ b) & 0xFEFEFEFE) >> 1) + (a & b)
+}
+
+// ================================================================ Huffman codes
+
+/*
+  A code as a table: first how many bits index it (at most 8), then its
+  entries: the length of a code in bits 0-7 and its symbol from bit 8;
+  for codes longer than the index, 64 + how many bits index the second
+  part, and where that starts, from the table's first entry.
+
+  Reads one from bit `bp`: the list has the bit after it (or -1 when it
+  isn't valid), then the table.
+*/
+let LENGTH_ORDER = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+private fn read_lengths(z: Bytes, from: Int, end: Int, alphabet: Int) -> List[Int] {
+  let order = LENGTH_ORDER
+  var out = List.filled(alphabet + 1, 0)
+  var short = List.filled(19, 0)
+  var bp = from
+  out[alphabet] = -1
+
+  // ---- a simple code: one or two symbols, written plainly
+  if bits_at(z, bp, 1) == 1 {
+    let two = bits_at(z, bp + 1, 1) == 1
+    let wide = bits_at(z, bp + 2, 1) == 1 ? 8 : 1
+    let a = bits_at(z, bp + 3, wide)
+    bp += 3 + wide
+    var c = a
+    if two {
+      c = bits_at(z, bp, 8)
+      bp += 8
+    }
+    if a >= alphabet or c >= alphabet {
+      return out
+    }
+    out[a] = 1
+    out[c] = 1
+    out[alphabet] = bp
+    return out
+  }
+
+  // ---- lengths, themselves coded
+  let n = bits_at(z, bp + 1, 4) + 4
+  bp += 5
+  for i in 0..n {
+    short[order[i]] = bits_at(z, bp, 3)
+    bp += 3
+  }
+  if bp > end {
+    return out
+  }
+  let t = table(short, 19)
+  if t.len() == 0 {
+    return out
+  }
+  var most = alphabet
+  bp++
+  if bits_at(z, bp - 1, 1) == 1 {
+    let wide = 2 + 2 * bits_at(z, bp, 3)
+    most = 2 + bits_at(z, bp + 3, wide)
+    bp += 3 + wide
+    if most > alphabet {
+      return out
+    }
+  }
+
+  let mask = (1 << t[0]) - 1
+  var i = 0
+  var before = 8
+  while i < alphabet and most > 0 {
+    if bp > end {
+      return out
+    }
+    most--
+    let v = z.uint32_le(bp >> 3) >> (bp & 7)
+    let e = t[1 + (v & mask)]
+    let sym = e >> 8
+    let l = e & 255
+    bp += l
+    if sym < 16 {
+      out[i] = sym
+      i++
+      before = sym > 0 ? sym : before
+    } else {
+      let x = v >> l
+      var times = 3 + (x & 3)
+      var bits = 2
+      if sym == 17 {
+        times = 3 + (x & 7)
+        bits = 3
+      } else if sym == 18 {
+        times = 11 + (x & 127)
+        bits = 7
+      }
+      bp += bits
+      if i + times > alphabet {
+        return out
+      }
+      for _k in 0..times {
+        out[i] = sym == 16 ? before : 0
+        i++
+      }
+    }
+  }
+  out[alphabet] = bp
+  out
+}
+
+// The table of the codes with these lengths (at most 15 bits each); empty
+// when they don't fill the space exactly. One symbol alone takes no bits.
+private fn table(lens: List[Int], n: Int) -> List[Int] {
+  var t: List[Int] = []
+  var count = List.filled(16, 0)
+  var next = List.filled(16, 0)
+  var used = 0
+  var one = 0
+  var max = 0
+  for i in 0..n {
+    if lens[i] > 0 {
+      count[lens[i]] += 1
+      used++
+      one = i
+      if lens[i] > max {
+        max = lens[i]
+      }
+    }
+  }
+  if used == 1 {
+    t.push(0)
+    t.push(one << 8)
+    return t
+  }
+  var code = 0
+  for l in 1..16 {
+    code = (code + count[l - 1]) << 1
+    next[l] = code
+    if code + count[l] > 1 << l {
+      return t
+    }
+  }
+  if used == 0 or next[max] + count[max] != 1 << max {
+    return t
+  }
+
+  let root = max < 8 ? max : 8
+  let sub = max - root
+  t.push(root)
+  for _i in 0..1 << root {
+    t.push(0)
+  }
+  for s in 0..n {
+    let l = lens[s]
+    if l > 0 {
+      var c = next[l]
+      next[l] += 1
+      var rev = 0
+      for _k in 0..l {
+        rev = (rev << 1) | (c & 1)
+        c = c >> 1
+      }
+      if l <= root {
+        var j = rev
+        while j < 1 << root {
+          t[1 + j] = (s << 8) | l
+          j += 1 << l
+        }
+      } else {
+        let first = rev & 255
+        if t[1 + first] == 0 {
+          t[1 + first] = ((t.len() - 1) << 8) | (64 + sub)
+          for _k in 0..1 << sub {
+            t.push(0)
+          }
+        }
+        let start = t[1 + first] >> 8
+        var j = rev >> 8
+        while j < 1 << sub {
+          t[1 + start + j] = (s << 8) | l
+          j += 1 << (l - 8)
+        }
+      }
+    }
+  }
+  t
+}
+
+/*
+  The groups of five codes (green with lengths and cache places, red,
+  blue, opacity, distances) from bit `bp`. `used` says which of them the
+  picture needs; the others are read and dropped.
+
+  The list: the bit after them (or -1 for a code that isn't valid, -2 for
+  too many), then for each group 6 numbers: for each code, its table's
+  first entry in this list and its index bits (place << 8 | bits), and
+  whether red, blue and opacity never change; then the tables.
+*/
+let MAX_TABLES = 16_777_216
+
+private fn groups(z: Bytes, from: Int, end: Int, used: List[Bool], cache: Int) -> List[Int] {
+  let n = used.len()
+  var out = List.filled(1 + 6 * n, 0)
+  out[0] = -1
+  var bp = from
+  for g in 0..n {
+    var plain = 1
+    for k in 0..5 {
+      let alphabet = k == 0 ? 280 + cache : (k == 4 ? 40 : 256)
+      let lens = read_lengths(z, bp, end, alphabet)
+      bp = lens[alphabet]
+      if bp < 0 or bp > end {
+        return out
+      }
+      let t = table(lens, alphabet)
+      if t.len() == 0 {
+        return out
+      }
+      if used[g] {
+        if out.len() + t.len() > MAX_TABLES {
+          out[0] = -2
+          return out
+        }
+        out[1 + 6 * g + k] = (out.len() << 8) | t[0]
+        for i in 1..t.len() {
+          out.push(t[i])
+        }
+        if k > 0 and k < 4 and t[0] > 0 {
+          plain = 0
+        }
+      }
+    }
+    out[1 + 6 * g + 5] = plain
+  }
+  out[0] = bp
+  out
+}
+
+// ================================================================ pixels
+
+// Short distances mean neighbours: (rows up) * 16 + 8 - (columns left).
+let NEAR = [24, 7, 23, 25, 40, 6, 39, 41, 22, 26, 38, 42, 56, 5, 55, 57, 21, 27, 54, 58, 37, 43, 72, 4, 71, 73, 20, 28, 53, 59, 70, 74, 36, 44, 88, 69, 75, 52, 60, 3, 87, 89, 19, 29, 86, 90, 35, 45, 68, 76, 85, 91, 51, 61, 104, 2, 103, 105, 18, 30, 102, 106, 34, 46, 84, 92, 67, 77, 101, 107, 50, 62, 120, 1, 119, 121, 83, 93, 17, 31, 100, 108, 66, 78, 118, 122, 33, 47, 117, 123, 49, 63, 99, 109, 82, 94, 0, 116, 124, 65, 79, 16, 32, 98, 110, 48, 115, 125, 81, 95, 64, 114, 126, 97, 111, 80, 113, 127, 96, 112]
+
+/*
+  An image of `w` x `h` pixels from bit `from`, and the bit after it as
+  one item more. The main picture (`main`) may have several groups of
+  codes, chosen for each tile by an image of its own.
+*/
+private fn coded(z: Bytes, from: Int, end: Int, w: Int, h: Int, main: Bool) -> List[Int]! {
+  var bp = from
+  var cache_bits = 0
+  if bits_at(z, bp, 1) == 1 {
+    cache_bits = bits_at(z, bp + 1, 4)
+    bp += 4
+    if cache_bits < 1 or cache_bits > 11 {
+      trouble(2)
+    }
+  }
+  bp++
+
+  // ---- which group each tile uses
+  var tile = 0
+  var meta: List[Int] = []
+  var used = [true]
+  if main {
+    if bits_at(z, bp, 1) == 1 {
+      tile = bits_at(z, bp + 1, 3) + 2
+      meta = coded(z, bp + 4, end, tiles(w, tile), tiles(h, tile), false)
+      bp = meta[meta.len() - 1]
+      var most = 0
+      for i in 0..meta.len() - 1 {
+        let g = (meta[i] >> 8) & 0xFFFF
+        meta[i] = g
+        most = g > most ? g : most
+      }
+      used = List.filled(most + 1, false)
+      for i in 0..meta.len() - 1 {
+        used[meta[i]] = true
+      }
+    } else {
+      bp++
+    }
+  }
+  if bp > end {
+    trouble(1)
+  }
+
+  let cache_size = cache_bits > 0 ? 1 << cache_bits : 0
+  let codes = groups(z, bp, end, used, cache_size)
+  bp = codes[0]
+  if bp < 0 {
+    trouble(bp == -1 ? 3 : 4)
+  }
+
+  // ---- the pixels
+  let near = NEAR
+  let n = w * h
+  let across = tiles(w, tile)
+  let tile_mask = tile > 0 ? (1 << tile) - 1 : -1
+  let cache_shift = 32 - cache_bits
+  var cache = List.filled(cache_size + 1, 0)
+  var out = List.filled(n + 1, 0)
+  var i = 0
+  var x = 0
+  var y = 0
+  var fresh = true
+  var bad = 0
+
+  // The group's codes: where each table is, and its mask.
+  var gt = 0
+  var gm = 0
+  var rt = 0
+  var rm = 0
+  var bt = 0
+  var bm = 0
+  var at = 0
+  var am = 0
+  var dt = 0
+  var dm = 0
+  var plain = false
+  var rest = 0
+
+  while i < n {
+    if fresh or (x & tile_mask) == 0 {
+      let g = 1 + 6 * (tile > 0 ? meta[(y >> tile) * across + (x >> tile)] : 0)
+      gt = codes[g] >> 8
+      gm = (1 << (codes[g] & 255)) - 1
+      rt = codes[g + 1] >> 8
+      rm = (1 << (codes[g + 1] & 255)) - 1
+      bt = codes[g + 2] >> 8
+      bm = (1 << (codes[g + 2] & 255)) - 1
+      at = codes[g + 3] >> 8
+      am = (1 << (codes[g + 3] & 255)) - 1
+      dt = codes[g + 4] >> 8
+      dm = (1 << (codes[g + 4] & 255)) - 1
+      plain = codes[g + 5] == 1
+      rest = ((codes[at] >> 8) << 24) | ((codes[rt] >> 8) << 16) | (codes[bt] >> 8)
+      fresh = false
+    }
+    if bp > end {
+      bad = 1
+      break
+    }
+
+    var v = z.int64_le(bp >> 3) >> (bp & 7)
+    var e = codes[gt + (v & gm)]
+    if e & 64 != 0 {
+      e = codes[gt + (e >> 8) + ((v >> 8) & ((1 << (e & 63)) - 1))]
+    }
+    bp += e & 63
+    let sym = e >> 8
+
+    if sym < 256 {
+      // ---- a pixel, part by part
+      var p = rest | (sym << 8)
+      if not plain {
+        v = v >> (e & 63)
+        var r = codes[rt + (v & rm)]
+        if r & 64 != 0 {
+          r = codes[rt + (r >> 8) + ((v >> 8) & ((1 << (r & 63)) - 1))]
+        }
+        v = v >> (r & 63)
+        var c = codes[bt + (v & bm)]
+        if c & 64 != 0 {
+          c = codes[bt + (c >> 8) + ((v >> 8) & ((1 << (c & 63)) - 1))]
+        }
+        bp += (r & 63) + (c & 63)
+        v = z.uint32_le(bp >> 3) >> (bp & 7)
+        var a = codes[at + (v & am)]
+        if a & 64 != 0 {
+          a = codes[at + (a >> 8) + ((v >> 8) & ((1 << (a & 63)) - 1))]
+        }
+        bp += a & 63
+        p = ((a >> 8) << 24) | ((r >> 8) << 16) | (sym << 8) | (c >> 8)
+      }
+      out[i] = p
+      if cache_size > 0 {
+        cache[((p * 0x1E35A7BD) & 0xFFFFFFFF) >> cache_shift] = p
+      }
+      i++
+      x++
+      if x == w {
+        x = 0
+        y++
+      }
+      continue
+    }
+
+    if sym >= 280 {
+      // ---- a colour seen lately
+      let p = cache[sym - 280]
+      out[i] = p
+      cache[((p * 0x1E35A7BD) & 0xFFFFFFFF) >> cache_shift] = p
+      i++
+      x++
+      if x == w {
+        x = 0
+        y++
+      }
+      continue
+    }
+
+    // ---- a copy: how long, then from how far back
+    v = v >> (e & 63)
+    let ls = sym - 256
+    var len = ls + 1
+    if ls > 3 {
+      let extra = (ls - 2) >> 1
+      len = ((2 + (ls & 1)) << extra) + (v & ((1 << extra) - 1)) + 1
+      bp += extra
+    }
+    v = z.int64_le(bp >> 3) >> (bp & 7)
+    var d = codes[dt + (v & dm)]
+    if d & 64 != 0 {
+      d = codes[dt + (d >> 8) + ((v >> 8) & ((1 << (d & 63)) - 1))]
+    }
+    v = v >> (d & 63)
+    bp += d & 63
+    let ds = d >> 8
+    var far = ds + 1
+    if ds > 3 {
+      let extra = (ds - 2) >> 1
+      far = ((2 + (ds & 1)) << extra) + (v & ((1 << extra) - 1)) + 1
+      bp += extra
+    }
+    if far > 120 {
+      far -= 120
+    } else {
+      let q = near[far - 1]
+      far = (q >> 4) * w + 8 - (q & 15)
+      if far < 1 {
+        far = 1
+      }
+    }
+    if far > i or len > n - i {
+      bad = 2
+      break
+    }
+    for k in 0..len {
+      out[i + k] = out[i + k - far]
+    }
+    if cache_size > 0 {
+      for k in 0..len {
+        let p = out[i + k]
+        cache[((p * 0x1E35A7BD) & 0xFFFFFFFF) >> cache_shift] = p
+      }
+    }
+    i += len
+    x += len
+    while x >= w {
+      x -= w
+      y++
+    }
+    fresh = i < n
+  }
+  if bad == 0 and bp > end {
+    bad = 1
+  }
+  if bad > 0 {
+    trouble(bad)
+  }
+  out[n] = bp
+  out
+}
+
+// ================================================================ transforms, undone
+
+private fn undo(t: Transform, given: List[Int], height: Int) -> List[Int] {
+  if t.kind == PALETTE {
+    return unpack_colors(given, t.width, height, t.bits, t.data)
+  }
+  if t.kind == PREDICT {
+    return unpredict(given, t.width, height, t.bits, t.data)
+  }
+
+  // The greens were taken off the reds and blues.
+  var px = given
+  if t.kind == SUBTRACT_GREEN {
+    for i in 0..px.len() {
+      let p = px[i]
+      let g = (p >> 8) & 255
+      px[i] = (p & 0xFF00FF00) | (((p & 0xFF00FF) + g * 0x10001) & 0xFF00FF)
+    }
+    return px
+  }
+
+  // A share of the green was taken off the red and the blue, and of the
+  // red off the blue: shares of 32, by tile.
+  let w = t.width
+  let bits = t.bits
+  let data = t.data
+  let across = tiles(w, bits)
+  for y in 0..height {
+    for x in 0..w {
+      let m = data[(y >> bits) * across + (x >> bits)]
+      let p = px[y * w + x]
+      let g = (((p >> 8) & 255) ^ 128) - 128
+      let r = (((p >> 16) & 255) + (((((m & 255) ^ 128) - 128) * g) >> 5)) & 255
+      let b = (p & 255) + (((((m >> 8) & 255 ^ 128) - 128) * g) >> 5) + (((((m >> 16) & 255 ^ 128) - 128) * ((r ^ 128) - 128)) >> 5)
+      px[y * w + x] = (p & 0xFF00FF00) | (r << 16) | (b & 255)
+    }
+  }
+  px
+}
+
+// Places in a palette, in the greens, several to a pixel when it is small.
+private fn unpack_colors(px: List[Int], w: Int, h: Int, bits: Int, colors: List[Int]) -> List[Int] {
+  var out = List.filled(w * h, 0)
+  let across = tiles(w, bits)
+  let wide = 8 >> bits
+  let mask = (1 << wide) - 1
+  for y in 0..h {
+    for x in 0..w {
+      let p = px[y * across + (x >> bits)] >> 8
+      out[y * w + x] = colors[(p >> ((x & ((1 << bits) - 1)) * wide)) & mask]
+    }
+  }
+  out
+}
+
+// The sum of the differences between the parts of two pixels.
+@inline
+private fn apart(a: Int, b: Int) -> Int {
+  let d0 = (a & 255) - (b & 255)
+  let d1 = ((a >> 8) & 255) - ((b >> 8) & 255)
+  let d2 = ((a >> 16) & 255) - ((b >> 16) & 255)
+  let d3 = ((a >> 24) & 255) - ((b >> 24) & 255)
+  (d0 < 0 ? -d0 : d0) + (d1 < 0 ? -d1 : d1) + (d2 < 0 ? -d2 : d2) + (d3 < 0 ? -d3 : d3)
+}
+
+// a + b - c for one part, kept from 0 to 255.
+@inline
+private fn sum_part(a: Int, b: Int, c: Int, s: Int) -> Int {
+  let v = ((a >> s) & 255) + ((b >> s) & 255) - ((c >> s) & 255)
+  (v < 0 ? 0 : (v > 255 ? 255 : v)) << s
+}
+
+// a + (a - b) / 2 for one part, kept from 0 to 255.
+@inline
+private fn half_part(a: Int, b: Int, s: Int) -> Int {
+  let d = ((a >> s) & 255) - ((b >> s) & 255)
+  let v = ((a >> s) & 255) + (d < 0 ? -(-d >> 1) : d >> 1)
+  (v < 0 ? 0 : (v > 255 ? 255 : v)) << s
+}
+
+// Each pixel was sent as its difference from a guess made of those
+// around it; which guess, the tile's green says.
+private fn unpredict(given: List[Int], w: Int, h: Int, bits: Int, data: List[Int]) -> List[Int] {
+  var out = List.filled(w * h, 0)
+  let across = tiles(w, bits)
+  for y in 0..h {
+    for x in 0..w {
+      let i = y * w + x
+      var guess = 0xFF000000
+      if y == 0 {
+        if x > 0 {
+          guess = out[i - 1]
+        }
+      } else if x == 0 {
+        guess = out[i - w]
+      } else {
+        let mode = (data[(y >> bits) * across + (x >> bits)] >> 8) & 15
+        let l = out[i - 1]
+        let t = out[i - w]
+        let tr = out[i - w + 1]
+        let tl = out[i - w - 1]
+        if mode == 1 {
+          guess = l
+        } else if mode == 2 {
+          guess = t
+        } else if mode == 3 {
+          guess = tr
+        } else if mode == 4 {
+          guess = tl
+        } else if mode == 5 {
+          guess = average(average(l, tr), t)
+        } else if mode == 6 {
+          guess = average(l, tl)
+        } else if mode == 7 {
+          guess = average(l, t)
+        } else if mode == 8 {
+          guess = average(tl, t)
+        } else if mode == 9 {
+          guess = average(t, tr)
+        } else if mode == 10 {
+          guess = average(average(l, tl), average(t, tr))
+        } else if mode == 11 {
+          // The one of the two nearest to l + t - tl.
+          guess = apart(t, tl) < apart(l, tl) ? l : t
+        } else if mode == 12 {
+          guess = sum_part(l, t, tl, 0) | sum_part(l, t, tl, 8) | sum_part(l, t, tl, 16) | sum_part(l, t, tl, 24)
+        } else if mode == 13 {
+          let m = average(l, t)
+          guess = half_part(m, tl, 0) | half_part(m, tl, 8) | half_part(m, tl, 16) | half_part(m, tl, 24)
+        }
+      }
+      out[i] = add(given[i], guess)
+    }
+  }
+  out
+}

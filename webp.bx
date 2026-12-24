@@ -1,14 +1,246 @@
+/*
+  webp: the WebP container (RFC 9649): one picture, lossy or lossless,
+  with or without opacity, or an animation. The pixels themselves are
+  read by vp8.bx and vp8l.bx.
+
+  Colour profiles, EXIF and XMP are passed over, as libwebp's own
+  decoder does.
+*/
+
 import image
+import vp8
+import vp8l
+
+let VP8_ = 0x56503820
+let VP8L = 0x5650384C
+let VP8X = 0x56503858
+let ALPH = 0x414C5048
+let ANIM = 0x414E494D
+let ANMF = 0x414E4D46
+
 type Header {
   width: Int
   height: Int
+
+  // Where the first chunk starts, and where the last one ends.
+  from: Int
+  end: Int
+
+  // The flags of a VP8X chunk, 0 without one.
+  flags: Int
 }
+
 fn is_webp(b: Bytes) -> Bool {
-  b.len() < 0
+  b.len() >= 12 and b.uint32_be(0) == 0x52494646 and b.uint32_be(8) == 0x57454250
 }
+
+// Three bytes, the smallest first.
+private fn three(b: Bytes, at: Int) -> Int {
+  b.uint16_le(at) | (b.byte(at + 2) << 16)
+}
+
 fn header(b: Bytes) -> Header! {
-  Invalid("x{b.len()}")
+  if not is_webp(b) {
+    return Invalid("webp: not a WebP file")
+  }
+
+  // The size in the file counts from byte 8. More bytes may follow it.
+  let end = 8 + b.uint32_le(4)
+  if end > b.len() or end < 20 {
+    return Invalid("webp: the file is cut short")
+  }
+  let kind = b.uint32_be(12)
+  if kind == VP8X {
+    if end < 30 or b.uint32_le(16) < 10 {
+      return Invalid("webp: the file is cut short in its header")
+    }
+    return Header(three(b, 24) + 1, three(b, 27) + 1, 12, end, b.byte(20))
+  }
+  let c = chunk(b, 12, end)
+  if kind == VP8L {
+    let h = vp8l.header(b, c.from, c.to)
+    return Header(h.width, h.height, 12, end, 0)
+  }
+  if kind == VP8_ {
+    let h = vp8.header(b, c.from, c.to)
+    return Header(h.width, h.height, 12, end, 0)
+  }
+  Invalid("webp: the file doesn't start with a picture")
 }
+
+type Chunk {
+  kind: Int
+  from: Int
+  to: Int
+  next: Int
+}
+
+private fn chunk(b: Bytes, at: Int, end: Int) -> Chunk! {
+  if at + 8 > end {
+    return Invalid("webp: the file is cut short")
+  }
+  let size = b.uint32_le(at + 4)
+  let from = at + 8
+  if from + size > end {
+    return Invalid("webp: the file is cut short in a chunk")
+  }
+  Chunk(b.uint32_be(at), from, from + size, from + size + (size & 1))
+}
+
+// A picture, and where the chunks after it start.
+type Picture {
+  image: image.Image
+  next: Int
+}
+
+// The picture in the chunks from `at` up to `end`, which must have this
+// size: VP8L, or VP8 with an ALPH chunk before it or not.
+private fn picture(b: Bytes, at: Int, end: Int, width: Int, height: Int) -> Picture! {
+  var p = at
+  var a = Chunk(0, 0, 0, 0)
+  while true {
+    let c = chunk(b, p, end)
+    p = c.next
+    if c.kind == ALPH and a.kind == 0 {
+      a = c
+    }
+    if c.kind == VP8L {
+      let h = vp8l.header(b, c.from, c.to)
+      same_size(h.width, h.height, width, height)
+      return Picture(image.Image(width, height, vp8l.decode(b, c.from, c.to), 8), p)
+    }
+    if c.kind == VP8_ {
+      let h = vp8.header(b, c.from, c.to)
+      same_size(h.width, h.height, width, height)
+      var px = vp8.decode(b, c.from, c.to)
+      if a.kind == ALPH {
+        let opacity = alpha(b, a.from, a.to, width, height)
+        for i in 0..px.len() {
+          px[i] = (px[i] & 0xFFFFFF00) | opacity[i]
+        }
+      }
+      return Picture(image.Image(width, height, px, 8), p)
+    }
+  }
+}
+
+private fn same_size(w: Int, h: Int, width: Int, height: Int) -> ! {
+  if w != width or h != height {
+    return Invalid("webp: a picture of {w} x {h} where the file says {width} x {height}")
+  }
+}
+
+// The opacity of a lossy picture: plain bytes or a lossless stream, each
+// row or column maybe sent as differences.
+private fn alpha(b: Bytes, at: Int, end: Int, w: Int, h: Int) -> List[Int]! {
+  if at >= end {
+    return Invalid("webp: the opacity is missing")
+  }
+  let flags = b.byte(at)
+  let way = (flags >> 2) & 3
+  var out: List[Int] = []
+  if flags & 3 == 1 {
+    out = vp8l.alpha(b, at + 1, end, w, h)
+  } else if flags & 3 == 0 {
+    if end - at - 1 < w * h {
+      return Invalid("webp: the opacity is cut short")
+    }
+    out = List.filled(w * h, 0)
+    for i in 0..w * h {
+      out[i] = b.byte(at + 1 + i)
+    }
+  } else {
+    return Invalid("webp: the opacity is coded in an unknown way")
+  }
+  if way == 0 {
+    return out
+  }
+
+  for y in 0..h {
+    for x in 0..w {
+      let i = y * w + x
+      var guess = 0
+      if y == 0 {
+        guess = x == 0 ? 0 : out[i - 1]
+      } else if x == 0 or way == 2 {
+        guess = out[i - w]
+      } else if way == 1 {
+        guess = out[i - 1]
+      } else {
+        let g = out[i - 1] + out[i - w] - out[i - w - 1]
+        guess = g < 0 ? 0 : (g > 255 ? 255 : g)
+      }
+      out[i] = (out[i] + guess) & 255
+    }
+  }
+  out
+}
+
+// The picture, or the frames of an animation (only the first one with
+// `one`). The caller has checked the limits for one frame.
 fn decode(b: Bytes, o: image.Options, one: Bool) -> image.Animation! {
-  Invalid("x{b.len()} {one} {o.max_bytes}")
+  let h = header(b)
+  if h.flags & 2 == 0 {
+    let still = picture(b, h.from, h.end, h.width, h.height)
+    return image.Animation([image.Frame(still.image, 0)], 1)
+  }
+
+  var canvas = image.filled(h.width, h.height, image.Color(0, 0, 0, 0))
+  var frames: List[image.Frame] = []
+  var plays = 0
+  var p = h.from
+  while p < h.end and not (one and frames.len() > 0) {
+    let c = chunk(b, p, h.end)
+    p = c.next
+    if c.kind == ANIM and c.to - c.from >= 6 {
+      plays = b.uint16_le(c.from + 4)
+    }
+    if c.kind != ANMF {
+      continue
+    }
+
+    if c.to - c.from < 24 {
+      return Invalid("webp: a frame is cut short")
+    }
+    if frames.len() >= o.max_frames {
+      return Invalid("webp: more than {o.max_frames} frames", {"too_large": "yes"})
+    }
+    image.check_pixels(h.width, h.height, frames.len() * h.width * h.height, o)
+    let x = 2 * three(b, c.from)
+    let y = 2 * three(b, c.from + 3)
+    let w = three(b, c.from + 6) + 1
+    let fh = three(b, c.from + 9) + 1
+    let flags = b.byte(c.from + 15)
+    if x + w > h.width or y + fh > h.height {
+      return Invalid("webp: a frame doesn't fit in the picture")
+    }
+    let part = picture(b, c.from + 16, c.to, w, fh).image
+
+    // Over what is there, or in its place.
+    canvas = flags & 2 == 0 ? canvas.draw(part, x, y) : place(canvas, part, x, y)
+    frames.push(image.Frame(canvas, three(b, c.from + 12)))
+    if flags & 1 == 1 {
+      canvas = place(canvas, image.filled(w, fh, image.Color(0, 0, 0, 0)), x, y)
+    }
+  }
+  if frames.len() == 0 {
+    return Invalid("webp: the animation has no frames")
+  }
+  image.Animation(frames, plays)
+}
+
+// `part` at x, y instead of what was there, opacity included.
+private fn place(m: image.Image, part: image.Image, x: Int, y: Int) -> image.Image {
+  var out = m
+  var px = m.pixels
+  let from = part.pixels
+  let w = part.width
+  let width = m.width
+  for j in 0..part.height {
+    for i in 0..w {
+      px[(y + j) * width + x + i] = from[j * w + i]
+    }
+  }
+  out.pixels = px
+  out
 }
