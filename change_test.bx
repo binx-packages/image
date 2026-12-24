@@ -1,0 +1,195 @@
+/* Cropping, turning, laying over, resizing. */
+
+import image
+
+// Three across, two down: 1 2 3 / 4 5 6 in red, opaque.
+private fn six() -> image.Image {
+  var px: List[Int] = []
+  for i in 1..7 {
+    px.push((i << 24) | 255)
+  }
+  image.Image(3, 2, px, 8)
+}
+
+// The reds, row by row.
+private fn reds(m: image.Image) -> String {
+  var rows: List[String] = []
+  for y in 0..m.height {
+    var row = ""
+    for x in 0..m.width {
+      row += "{m.at(x, y).r}"
+    }
+    rows.push(row)
+  }
+  rows.join("/")
+}
+
+private fn shown(c: image.Color) -> String {
+  "{c.r} {c.g} {c.b} {c.a}"
+}
+
+private fn problem(r: image.Image!) -> String {
+  match r {
+    ok(m) -> "{m.width} x {m.height}"
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ pixels
+
+fn test_pixels_are_numbers_that_can_be_changed() {
+  var m = image.filled(4, 3, image.rgb(0, 30, 80))
+  m.pixels[2 * m.width + 1] = image.pixel(image.Color(255, 128, 0, 200))
+  assert_eq(shown(m.at(1, 2)), "255 128 0 200")
+  assert_eq(shown(m.at(0, 0)), "0 30 80 255")
+  assert(not m.is_opaque())
+  assert(six().is_opaque())
+}
+
+fn test_bytes_there_and_back() -> ! {
+  let m = six()
+  let bytes = m.rgba()
+  assert_eq(bytes.slice(0, 8).hex(), "010000ff020000ff")
+  let back = image.from_rgba(3, 2, bytes)
+  assert_eq(reds(back), "123/456")
+  assert_eq(problem(image.from_rgba(2, 2, bytes)), "image: 24 bytes aren't the pixels of 2 x 2")
+  assert_eq(problem(image.from_rgba(0, 2, bytes)), "image: 24 bytes aren't the pixels of 0 x 2")
+
+  // More than one batch.
+  let big = image.filled(300, 300, image.rgb(1, 2, 3)).rgba()
+  assert_eq(big.len(), 360_000)
+  assert_eq(big.slice(359_996, 360_000).hex(), "010203ff")
+}
+
+// ================================================================ parts and turns
+
+fn test_crop() -> ! {
+  assert_eq(reds(six().crop(1, 0, 2, 2)), "23/56")
+  for bad in [[-1, 0, 1, 1], [0, 0, 4, 1], [2, 1, 2, 1], [0, 2, 1, 1], [0, 0, 0, 1]] {
+    let got = problem(six().crop(bad[0], bad[1], bad[2], bad[3]))
+    assert_eq(got, "image: can't take {bad[2]} x {bad[3]} at {bad[0]}, {bad[1]} out of 3 x 2")
+  }
+}
+
+fn test_turns() {
+  let m = six()
+  assert_eq(reds(m.rotate_right()), "41/52/63")
+  assert_eq(reds(m.rotate_left()), "36/25/14")
+  assert_eq(reds(m.rotate_half()), "654/321")
+  assert_eq(reds(m.flip_horizontal()), "321/654")
+  assert_eq(reds(m.flip_vertical()), "456/123")
+  assert_eq(reds(m.oriented(5)), "14/25/36")
+  assert_eq(reds(m.oriented(7)), "63/52/41")
+  assert_eq(reds(m.oriented(1)), "123/456")
+  assert_eq(reds(m.oriented(77)), "123/456")
+}
+
+// ================================================================ one over another
+
+fn test_draw_mixes_by_opacity() {
+  let blue = image.filled(3, 3, image.rgb(0, 0, 200))
+  let half = image.filled(2, 2, image.Color(200, 0, 0, 128))
+  let m = blue.draw(half, 2, 2)
+  assert_eq(shown(m.at(2, 2)), "100 0 100 255")
+  assert_eq(shown(m.at(1, 1)), "0 0 200 255")
+  assert_eq(shown(blue.draw(half, -1, -1).at(0, 0)), "100 0 100 255")
+
+  // Over nothing, the colour stays whole; under nothing too.
+  let empty = image.filled(2, 2, image.Color(9, 9, 9, 0))
+  assert_eq(shown(empty.draw(half, 0, 0).at(0, 0)), "200 0 0 128")
+  assert_eq(shown(half.draw(empty, 0, 0).at(0, 0)), "200 0 0 128")
+  assert_eq(shown(half.draw(half, 0, 0).at(0, 0)), "200 0 0 192")
+  assert_eq(shown(half.draw(blue, 0, 0).at(1, 1)), "0 0 200 255")
+
+  // Nowhere near it.
+  assert_eq(shown(blue.draw(half, 50, 50).at(2, 2)), "0 0 200 255")
+  assert_eq(shown(half.flatten(image.rgb(255, 255, 255)).at(0, 0)), "227 127 127 255")
+}
+
+// ================================================================ sizes
+
+fn test_every_filter_keeps_a_plain_colour() -> ! {
+  let filters = [image.Nearest, image.Box, image.Bilinear, image.CatmullRom, image.Lanczos]
+  let c = image.Color(200, 100, 50, 255)
+  let see = image.Color(200, 100, 50, 77)
+  for f in filters {
+    for size in [[1, 1], [3, 40], [17, 5], [100, 90]] {
+      let m = image.filled(23, 19, c).resize_with(size[0], size[1], f)
+      let t = image.filled(23, 19, see).resize_with(size[0], size[1], f)
+      assert_eq(m.pixels.len(), size[0] * size[1])
+      for i in 0..m.pixels.len() {
+        assert_eq(m.pixels[i], image.pixel(c))
+        assert_eq(t.pixels[i], image.pixel(see))
+      }
+    }
+  }
+}
+
+fn test_filters_give_the_expected_mix() -> ! {
+  // Black, white: 4 pixels out of 2.
+  let m = image.Image(2, 1, [0xFF, 0xFFFFFFFF], 8)
+  assert_eq(reds(m.resize_with(4, 1, image.Nearest)), "00255255")
+  assert_eq(reds(m.resize_with(4, 1, image.Bilinear)), "064191255")
+
+  // Half the size: the average of each pair.
+  let four = image.Image(4, 1, [10 << 24 | 255, 30 << 24 | 255, 70 << 24 | 255, 90 << 24 | 255], 8)
+  assert_eq(reds(four.resize_with(2, 1, image.Box)), "2080")
+}
+
+fn test_unseen_colours_never_show() -> ! {
+  // Green that can't be seen beside opaque red: no green at the edge.
+  let m = image.Image(2, 1, [0x00FF0000, 0xFF0000FF], 8)
+  for f in [image.Box, image.Bilinear, image.CatmullRom, image.Lanczos] {
+    let r = m.resize_with(5, 1, f)
+    for x in 0..5 {
+      assert_eq(r.at(x, 0).g, 0)
+      assert(r.at(x, 0).a == 0 or r.at(x, 0).r == 255)
+    }
+  }
+}
+
+fn test_16_bits_stay_16_bits() -> ! {
+  let p = (60000 << 48) | (30000 << 32) | (1000 << 16) | 0xFFFF
+  let m = image.Image(4, 4, List.filled(16, p), 16)
+  let r = m.resize(3, 3)
+  assert_eq(r.depth, 16)
+  assert_eq(shown(r.at(1, 1)), "60000 30000 1000 65535")
+  let clear = image.Image(4, 4, List.filled(16, 0), 16).resize(3, 3)
+  assert_eq(clear.at(1, 1).a, 0)
+  assert_eq(shown(m.to_8_bits().at(0, 0)), "234 117 3 255")
+  assert(m.is_opaque())
+}
+
+fn test_fit_keeps_proportions() -> ! {
+  let m = image.filled(400, 300, image.rgb(1, 2, 3))
+  assert_eq(problem(m.fit(200, 200)), "200 x 150")
+  assert_eq(problem(m.fit(200, 100)), "133 x 100")
+  assert_eq(problem(m.fit(500, 500)), "400 x 300")
+  assert_eq(problem(image.filled(1000, 1, image.rgb(1, 2, 3)).fit(10, 10)), "10 x 1")
+  assert_eq(problem(image.filled(1, 1000, image.rgb(1, 2, 3)).fit(10, 10)), "1 x 10")
+}
+
+fn test_fill_cuts_what_sticks_out() -> ! {
+  // Columns 1 to 6; a square keeps the middle, or a chosen side.
+  var px: List[Int] = []
+  for _y in 0..2 {
+    for x in 1..7 {
+      px.push((x << 24) | 255)
+    }
+  }
+  let m = image.Image(6, 2, px, 8)
+  assert_eq(reds(m.fill(2, 2)), "34/34")
+  assert_eq(reds(m.fill_with(2, 2, image.Box, 0, 50)), "12/12")
+  assert_eq(reds(m.fill_with(2, 2, image.Box, 100, 50)), "56/56")
+  assert_eq(problem(m.rotate_right().fill(2, 2)), "2 x 2")
+  assert_eq(problem(m.fill(40, 90)), "40 x 90")
+  assert_eq(problem(m.fill_with(2, 2, image.Box, 101, 0)), "image: the part to keep goes from 0 to 100, not 101, 0")
+}
+
+fn test_impossible_sizes_are_refused() -> ! {
+  let m = six()
+  assert_eq(problem(m.resize(0, 5)), "image: can't resize to 0 x 5")
+  assert_eq(problem(m.resize(1_000_000, 1_000_000)), "image: can't resize to 1000000 x 1000000")
+  assert_eq(problem(m.fit(5, -1)), "image: can't resize to 5 x -1")
+  assert_eq(problem(m.fill(4_611_686_018_427_387_904, 2)), "image: can't resize to 4611686018427387904 x 2")
+}

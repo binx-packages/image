@@ -1,0 +1,182 @@
+/* Writing PNG and JPEG, and reading them back. */
+
+import fs
+import image
+
+private fn small(name: String) -> image.Image! {
+  image.decode(fs.read_bytes("testdata/small/{name}"))
+}
+
+private fn same(a: image.Image, b: image.Image) -> Bool {
+  if a.width != b.width or a.height != b.height or a.depth != b.depth {
+    return false
+  }
+  for i in 0..a.pixels.len() {
+    if a.pixels[i] != b.pixels[i] {
+      return false
+    }
+  }
+  true
+}
+
+// The PNG's colour type and bits, once it reads back the same.
+private fn kind(m: image.Image) -> String! {
+  let data = image.encode_png(m)
+  let back = image.decode_with(data, image.Options(deep: true))
+  assert(same(m, back))
+  "{data.byte(25)}/{data.byte(24)}"
+}
+
+// `n` greys or colours, in a picture big enough for a palette to pay.
+private fn stripes(colors: List[image.Color]) -> image.Image {
+  var px: List[Int] = []
+  for y in 0..60 {
+    for x in 0..61 {
+      px.push(image.pixel(colors[(x + y) % colors.len()]))
+    }
+  }
+  image.Image(61, 60, px, 8)
+}
+
+// ================================================================ PNG
+
+fn test_png_keeps_every_pixel_and_picks_the_smallest_kind() -> ! {
+  assert_eq(kind(small("2x2.jpg")), "2/8")
+  assert_eq(kind(small("grey.jpg")), "0/8")
+  assert_eq(kind(small("lossless-clear.webp")), "6/8")
+
+  let black = image.rgb(0, 0, 0)
+  let white = image.rgb(255, 255, 255)
+  assert_eq(kind(stripes([black, white])), "0/1")
+  assert_eq(kind(stripes([black, white, image.rgb(85, 85, 85)])), "0/2")
+  var greys: List[image.Color] = []
+  for i in 0..16 {
+    greys.push(image.rgb(17 * i, 17 * i, 17 * i))
+  }
+  assert_eq(kind(stripes(greys)), "0/4")
+  assert_eq(kind(stripes([black, image.rgb(200, 30, 30)])), "3/1")
+  assert_eq(kind(stripes([black, white, image.Color(0, 99, 200, 128)])), "3/2")
+
+  // Many colours, some of them not opaque.
+  var colors: List[image.Color] = []
+  for i in 0..12 {
+    colors.push(image.Color(20 * i, 100, 0, i % 3 == 0 ? 90 : 255))
+  }
+  assert_eq(kind(stripes(colors)), "3/4")
+  for i in 0..100 {
+    colors.push(image.Color(i, 7 * i & 255, 9, 255))
+  }
+  assert_eq(kind(stripes(colors)), "3/8")
+}
+
+fn test_grey_with_opacity() -> ! {
+  var px: List[Int] = []
+  for i in 0..60 * 50 {
+    let g = i * 7 & 255
+    px.push((g * 0x1010100) | (i / 11 * 13 & 255))
+  }
+  assert_eq(kind(image.Image(60, 50, px, 8)), "4/8")
+}
+
+fn test_16_bit_pngs() -> ! {
+  for name in ["basn0g16", "basn2c16", "basn4a16", "basn6a16"] {
+    let m = image.decode_with(fs.read_bytes("testdata/pngsuite/{name}.png"), image.Options(deep: true))
+    assert_eq("{name} {kind(m)}", "{name} {name.slice(4, 5)}/16")
+  }
+}
+
+fn test_levels_change_the_size_not_the_picture() -> ! {
+  let m = small("q100.jpg")
+  let fast = image.encode_png_with(m, 0)
+  let tight = image.encode_png_with(m, 9)
+  assert(fast.len() > tight.len())
+  assert(same(image.decode(fast), m))
+  assert(same(image.decode(tight), m))
+}
+
+fn test_a_picture_of_several_batches() -> ! {
+  var px: List[Int] = []
+  for i in 0..900 * 700 {
+    px.push(((i * i + i / 900) & 0xFFFFFF) << 8 | 255)
+  }
+  assert_eq(kind(image.Image(900, 700, px, 8)), "2/8")
+}
+
+fn test_one_pixel() -> ! {
+  assert_eq(kind(image.filled(1, 1, image.rgb(1, 2, 3))), "2/8")
+}
+
+fn test_a_wrong_image_is_refused() -> ! {
+  let bad = image.Image(3, 3, [1, 2], 8)
+  let want = "image: 2 pixels of depth 8 aren't an image of 3 x 3"
+  match image.encode_png(bad) {
+    ok(_b) -> assert(false)
+    err(e) -> assert_eq(e.message, want)
+  }
+  match image.encode_jpeg(bad, 85) {
+    ok(_b) -> assert(false)
+    err(e) -> assert_eq(e.message, want)
+  }
+}
+
+// ================================================================ JPEG
+
+// How far apart two pictures are, on average, of 255.
+private fn distance(a: image.Image, b: image.Image) -> Int {
+  var sum = 0
+  for i in 0..a.pixels.len() {
+    for s in [8, 16, 24] {
+      let d = ((a.pixels[i] >> s) & 255) - ((b.pixels[i] >> s) & 255)
+      sum += d < 0 ? -d : d
+    }
+  }
+  sum / (3 * a.pixels.len())
+}
+
+fn test_jpeg_is_close_to_the_original() -> ! {
+  let m = small("lossless.webp")
+  let best = image.encode_jpeg_with(m, 100, true)
+  let good = image.encode_jpeg(m, 85)
+  let poor = image.encode_jpeg(m, 5)
+  assert(best.len() > good.len() and good.len() > poor.len())
+  assert_eq(distance(image.decode(best), m), 0)
+  assert(distance(image.decode(good), m) < 8)
+  assert(distance(image.decode(poor), m) < 30)
+
+  // Out of range is the nearest quality.
+  assert(image.encode_jpeg(m, 1000) == image.encode_jpeg(m, 100))
+  assert(image.encode_jpeg(m, -3) == image.encode_jpeg(m, 1))
+}
+
+fn test_jpegs_give_the_pixels_libjpeg_would() -> ! {
+  // The same picture written by cjpeg at the same settings decodes to the
+  // very same pixels (testdata/small/1x1.jpg and 2x2.jpg are cjpeg's).
+  let m = small("lossless.webp")
+  assert(same(image.decode(image.encode_jpeg_with(m, 80, true)), small("1x1.jpg")))
+  assert(same(image.decode(image.encode_jpeg(m, 80)), small("2x2.jpg")))
+}
+
+fn test_grey_jpeg_and_every_edge() -> ! {
+  let grey = image.encode_jpeg(small("grey.jpg"), 90)
+  let color = image.encode_jpeg(small("2x2.jpg"), 90)
+  assert(grey.len() < color.len())
+  for w in 1..18 {
+    let m = image.filled(w, 18 - w, image.rgb(120, 60, 30))
+    let back = image.decode(image.encode_jpeg(m, 95))
+    assert_eq("{back.width} {back.height}", "{w} {18 - w}")
+    assert(distance(back, m) < 3)
+  }
+}
+
+fn test_jpeg_has_no_opacity() -> ! {
+  let glass = image.filled(8, 8, image.Color(0, 0, 0, 0))
+  let c = image.decode(image.encode_jpeg(glass, 95)).at(3, 3)
+  assert_eq("{c.r} {c.g} {c.b}", "255 255 255")
+}
+
+fn test_a_jpeg_has_a_longest_side() -> ! {
+  match image.encode_jpeg(image.filled(65536, 1, image.rgb(0, 0, 0)), 85) {
+    ok(_b) -> assert(false)
+    err(e) -> assert_eq(e.message, "image: a JPEG has at most 65535 pixels a side, not 65536 x 1")
+  }
+}

@@ -1,0 +1,32 @@
+/*
+  libwebp's own test pictures: 131 files, lossy, lossless and with
+  opacity, each decoded to exactly the pixels `dwebp -nodither` gives
+  (testdata/webp-vectors.txt). testdata/fetch-webp-vectors.sh downloads
+  them; without them this test says so and passes.
+*/
+
+import fs
+import image
+
+private fn sum(m: image.Image) -> String {
+  var h = 0
+  for p in m.pixels {
+    h = (h * 31 + (p & 255 == 0 ? 0 : p)) & 0xFFFFFFFFFFFF
+  }
+  "{m.width} {m.height} {h}"
+}
+
+fn test_libwebps_test_pictures() -> ! {
+  if not fs.is_dir("testdata/webp-vectors") {
+    print("skipped: run testdata/fetch-webp-vectors.sh first")
+    return
+  }
+  var checked = 0
+  for line in fs.lines("testdata/webp-vectors.txt") {
+    let name = line.slice(0, line.find(" ") ?? 0)
+    let m = image.decode(fs.read_bytes("testdata/webp-vectors/{name}"))
+    assert_eq("{name} {sum(m)}", line)
+    checked++
+  }
+  assert_eq(checked, 131)
+}

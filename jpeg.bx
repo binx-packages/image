@@ -1270,6 +1270,11 @@ private fn colors(f: Picture, samples: List[Int], kind: Int) -> List[Int] {
       if kind == YCC {
         continue
       }
+
+      // YCCK turns into inks: the colours the other way around.
+      for x in 0..width {
+        px[o + x] = px[o + x] ^ 0xFFFFFF00
+      }
     } else {
       let flip = kind == CMYK ? 255 : 0
       for x in 0..width {

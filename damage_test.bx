@@ -1,0 +1,113 @@
+/*
+  Damaged files: cut short at every length, and with bytes changed at
+  random (always the same ones). Each must give an error or a picture of
+  the right size: never a panic, an endless loop, or huge memory.
+*/
+
+import fs
+import image
+import png
+
+private fn next(seed: Int) -> Int {
+  (seed * 1103515245 + 12345) & 0x7FFFFFFF
+}
+
+// Sets a PNG's checksums right, so that the damage gets past them.
+private fn checked(b: Bytes, table: List[Int]) -> Bytes {
+  var out = b
+  var p = 8
+  while p + 12 <= out.len() {
+    let len = out.uint32_be(p)
+    if p + 12 + len > out.len() {
+      break
+    }
+    let c = png.crc32(table, out, p + 4, p + 8 + len)
+    let crc = png.bytes([c >> 24, (c >> 16) & 255, (c >> 8) & 255, c & 255])
+    out = out.slice(0, p + 8 + len) + crc + out.slice(p + 12 + len, out.len())
+    p += 12 + len
+  }
+  out
+}
+
+// The file with one to four bytes changed, half of the time near its
+// start, where the tables are.
+private fn damaged(b: Bytes, seed: Int) -> Bytes {
+  var xs = List.filled(b.len(), 0)
+  for i in 0..b.len() {
+    xs[i] = b.byte(i)
+  }
+  var s = next(next(seed * 7919 + 13))
+  for _i in 0..1 + (s >> 8) % 4 {
+    s = next(s)
+    let near = (s >> 3) & 1 == 1 and xs.len() > 200
+    let at = (s >> 4) % (near ? 200 : xs.len())
+    s = next(s)
+    let how = (s >> 5) & 3
+    let any = (s >> 12) & 255
+    xs[at] = how == 0 ? xs[at] ^ (1 << ((s >> 9) & 7)) : (how == 1 ? 255 : (how == 2 ? 0 : any))
+  }
+  Bytes.from_list(xs) ?? b
+}
+
+// Reads it; true when that worked.
+private fn survives(data: Bytes) -> Bool {
+  match image.decode_all_with(data, image.Options(max_pixels: 200_000, max_frames: 20)) {
+    ok(a) -> {
+      for f in a.frames {
+        assert_eq(f.image.pixels.len(), f.image.width * f.image.height)
+      }
+      true
+    }
+    err(_e) -> false
+  }
+}
+
+private fn files(folder: String, end: String) -> List[String]! {
+  var out: List[String] = []
+  for name in fs.list(folder) {
+    if name.ends_with(end) {
+      out.push("{folder}/{name}")
+    }
+  }
+  out
+}
+
+private fn attack(names: List[String], rounds: Int) -> ! {
+  let table = png.crc_table()
+  var refused = 0
+  for name in names {
+    let good = fs.read_bytes(name)
+    for seed in 0..rounds {
+      let bad = damaged(good, seed)
+      let data = png.is_png(bad) ? checked(bad, table) : bad
+      if not survives(data) {
+        refused++
+      }
+    }
+
+    // Cut short: about 60 places.
+    let step = good.len() / 60 + 1
+    var n = 0
+    while n < good.len() {
+      survives(good.slice(0, n))
+      n += step
+    }
+  }
+  assert(refused > 0)
+}
+
+fn test_damaged_jpegs() -> ! {
+  attack(files("testdata/small", ".jpg"), 300)
+}
+
+fn test_damaged_gifs() -> ! {
+  attack(files("testdata/small", ".gif"), 300)
+}
+
+fn test_damaged_webps() -> ! {
+  attack(files("testdata/small", ".webp"), 300)
+}
+
+fn test_damaged_pngs() -> ! {
+  attack(files("testdata/pngsuite", ".png"), 40)
+}

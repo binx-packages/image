@@ -62,6 +62,9 @@ fn decode(b: Bytes, o: image.Options, one: Bool) -> image.Animation! {
 
   var frames: List[image.Frame] = []
   var plays = 1
+
+  // The pixels unpacked so far: frames can be bigger than the picture.
+  var area = 0
   var canvas = List.filled(width * h.height, 0)
   var under = canvas
 
@@ -124,7 +127,8 @@ fn decode(b: Bytes, o: image.Options, one: Bool) -> image.Animation! {
     let fh = b.uint16_le(p + 7)
     let f = b.byte(p + 9)
     p += 10
-    image.check_pixels(w, fh, 0, o)
+    image.check_pixels(w, fh, area, o)
+    area += w * fh
     var palette = shared
     if f & 128 != 0 {
       let n = 2 << (f & 7)

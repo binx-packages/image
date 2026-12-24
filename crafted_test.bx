@@ -1,0 +1,527 @@
+/*
+  Files made by hand, bit by bit, for what no ordinary program writes:
+  rare but valid ones that must be read, and broken ones that must give
+  the right error.
+*/
+
+import fs
+import gif
+import image
+import jpeg
+import png
+import webp
+
+private fn why(data: Bytes) -> String {
+  match image.decode_all(data) {
+    ok(a) -> "read: {a.frames[0].image.width} x {a.frames[0].image.height}"
+    err(e) -> e.message
+  }
+}
+
+private fn small(name: String) -> Bytes! {
+  fs.read_bytes("testdata/small/{name}")
+}
+
+// "FF D8" as bytes; spaces don't matter.
+private fn hex(s: String) -> Bytes {
+  let digits = "0123456789ABCDEF"
+  let t = s.replace(" ", "")
+  var out: List[Int] = []
+  for i in 0..t.len() / 2 {
+    let a = digits.find(t.slice(2 * i, 2 * i + 1)) ?? 0
+    let b = digits.find(t.slice(2 * i + 1, 2 * i + 2)) ?? 0
+    out.push(16 * a + b)
+  }
+  png.bytes(out)
+}
+
+// `b` with the byte at `at` changed.
+private fn with_byte(b: Bytes, at: Int, v: Int) -> Bytes {
+  b.slice(0, at) + png.bytes([v]) + b.slice(at + 1, b.len())
+}
+
+private fn joined(lists: List[List[Int]]) -> List[Int] {
+  var out: List[Int] = []
+  for l in lists {
+    for x in l {
+      out.push(x)
+    }
+  }
+  out
+}
+
+// Pairs of a number and how many bits it takes, the lowest bit first (as
+// deflate, GIF and WebP want them) or the highest (as JPEG does).
+private fn packed(pairs: List[Int], high_first: Bool) -> Bytes {
+  var out: List[Int] = []
+  var byte = 0
+  var n = 0
+  for i in 0..pairs.len() / 2 {
+    let size = pairs[2 * i + 1]
+    for k in 0..size {
+      let bit = (pairs[2 * i] >> (high_first ? size - 1 - k : k)) & 1
+      byte = byte | (bit << (high_first ? 7 - n : n))
+      n++
+      if n == 8 {
+        out.push(byte)
+        byte = 0
+        n = 0
+      }
+    }
+  }
+  if n > 0 {
+    out.push(byte)
+  }
+  png.bytes(out)
+}
+
+// ================================================================ the reader of each format
+
+fn test_each_reader_refuses_other_files() -> ! {
+  let other = "certainly not a picture, but long enough".to_bytes()
+  var said: List[String] = []
+  png.header(other) catch e {
+    said.push(e.message)
+    png.Header(0, 0, 0, 0, false)
+  }
+  jpeg.header(other) catch e {
+    said.push(e.message)
+    jpeg.Header(0, 0, 0, false, 0)
+  }
+  jpeg.decode(other) catch e {
+    said.push(e.message)
+    image.filled(1, 1, image.rgb(0, 0, 0))
+  }
+  gif.header(other) catch e {
+    said.push(e.message)
+    gif.Header(0, 0)
+  }
+  webp.header(other) catch e {
+    said.push(e.message)
+    webp.Header(0, 0, 0, 0, 0)
+  }
+  let want = "png: not a PNG file|jpeg: not a JPEG file|jpeg: not a JPEG file|gif: not a GIF file|webp: not a WebP file"
+  assert_eq(said.join("|"), want)
+}
+
+fn test_parts_left_out_have_a_usual_value() {
+  assert_eq(image.Info(format: "png", width: 1, height: 2).orientation, 1)
+  assert_eq(image.Color(r: 1, g: 2, b: 3).a, 255)
+  assert_eq(image.Image(width: 1, height: 1, pixels: [0]).depth, 8)
+}
+
+// test-panic: image: there is no pixel at 3, 0 in an image of 3 x 2
+fn test_a_pixel_outside() {
+  image.filled(3, 2, image.rgb(1, 2, 3)).at(3, 0)
+}
+
+// ================================================================ GIF
+
+// One frame of 1 x 1 with this palette flag and this data.
+private fn one_pixel_gif(flags: String, palette: String, data: String) -> Bytes {
+  hex("474946383961 0100 0100 {flags} 00 00 {palette} 2C 0000 0000 0100 0100 00 {data} 3B")
+}
+
+fn test_gifs_made_by_hand() -> ! {
+  // Codes of 3 bits: clear, a colour, end.
+  assert_eq(why(one_pixel_gif("80", "0000FF FF0000", "02 02 4C01 00")), "read: 1 x 1")
+  let wrong = why(one_pixel_gif("80", "0000FF FF0000", "02 02 5C01 00"))
+  assert_eq(wrong, "gif: a frame uses a colour that isn't in its palette")
+  assert_eq(why(one_pixel_gif("00", "", "02 02 4C01 00")), "gif: a frame has no palette")
+  assert_eq(why(one_pixel_gif("80", "0000FF FF0000", "0C 02 4C01 00")), "gif: a frame's code size isn't valid")
+
+  assert_eq(why(hex("474946383961 0100 0100 00 00 00 3B")), "gif: there is no picture in the file")
+  assert_eq(why(hex("474946383961 0100 0100 00 00 00")), "gif: the file is cut short")
+  assert_eq(why(hex("474946383961 0100")), "gif: the file is cut short in its header")
+}
+
+// ================================================================ PNG
+
+private fn chunk(kind: String, data: Bytes) -> Bytes {
+  let body = kind.to_bytes() + data
+  let n = data.len()
+  let c = png.crc32(png.crc_table(), body, 0, body.len())
+  let size = png.bytes([n >> 24, (n >> 16) & 255, (n >> 8) & 255, n & 255])
+  size + body + png.bytes([c >> 24, (c >> 16) & 255, (c >> 8) & 255, c & 255])
+}
+
+// A PNG of 1 x 1 with this colour type and these chunks before its end.
+private fn small_png(color: Int, chunks: Bytes) -> Bytes {
+  let head = png.bytes([0, 0, 0, 1, 0, 0, 0, 1, 8, color, 0, 0, 0])
+  hex("89504E470D0A1A0A") + chunk("IHDR", head) + chunks + chunk("IEND", "".to_bytes())
+}
+
+// The zlib data of a grey pixel: a row's filter (0) and the pixel (0).
+let GREY_PIXEL = "7801 010200FDFF 0000 00020001"
+
+fn test_png_chunks_in_the_wrong_place() -> ! {
+  let data = chunk("IDAT", hex(GREY_PIXEL))
+  let palette = chunk("PLTE", png.bytes([1, 2, 3]))
+  let clear = chunk("tRNS", png.bytes([0, 0]))
+  assert_eq(why(small_png(0, data)), "read: 1 x 1")
+  assert_eq(why(small_png(0, clear + data)), "read: 1 x 1")
+
+  assert_eq(why(small_png(3, palette + palette + data)), "png: the palette is in the wrong place")
+  assert_eq(why(small_png(0, clear + clear + data)), "png: the transparency is in the wrong place")
+  assert_eq(why(small_png(4, clear + data)), "png: the transparency chunk isn't valid for this image")
+  assert_eq(why(small_png(0, chunk("IHDR", png.bytes([0])) + data)), "png: there are two headers")
+  assert_eq(why(small_png(0, data + chunk("IEND", png.bytes([0])))), "png: the end chunk isn't empty")
+}
+
+private fn png_says(zlib: Bytes) -> String {
+  why(small_png(0, chunk("IDAT", zlib)))
+}
+
+fn test_png_data_cut_short_or_broken() -> ! {
+  let short = "png: the pixel data is cut short"
+  let broken = "png: the pixel data is damaged"
+  let zlib = hex("7801")
+
+  // Stored blocks: nothing after the start, half a length, fewer bytes
+  // than it says, lengths that don't match, no checksum at the end.
+  assert_eq(png_says(zlib), short)
+  assert_eq(png_says(hex("7801 01 02")), short)
+  assert_eq(png_says(hex("7801 01 0900 F6FF 0000")), short)
+  assert_eq(png_says(hex("7801 01 0200 F6FF 0000 00000000")), broken)
+  assert_eq(png_says(hex("7801 01 0200 FDFF 0000 0002")), short)
+  assert_eq(png_says(hex("7801 07 00 00 00 00 00")), broken)
+
+  // Blocks with their own codes. The start: last block, kind 2, 257 and 1
+  // codes, then how many lengths of lengths (for 16, 17, 18, 0, 8...).
+  let start = [1, 1, 2, 2, 0, 5, 0, 5]
+  assert_eq(png_says(zlib + packed(joined([start, [15, 4]]), false)), broken)
+
+  // 0 has the code 0 and nothing else has one: 1 means nothing.
+  assert_eq(png_says(zlib + packed(joined([start, [0, 4, 0, 9, 1, 3, 1, 1, 0, 32]]), false)), broken)
+
+  // A repeat (16, code 1) with nothing before it.
+  assert_eq(png_says(zlib + packed(joined([start, [0, 4, 1, 3, 0, 6, 1, 3, 1, 1, 0, 32]]), false)), broken)
+
+  // The lengths stop before the 258th.
+  assert_eq(png_says(zlib + packed(joined([start, [0, 4, 0, 9, 1, 3, 0, 9]]), false)), broken)
+}
+
+fn test_a_png_with_very_wide_rows() -> ! {
+  var px: List[Int] = []
+  for i in 0..30_000 * 2 {
+    px.push(((i * 2_654_435 & 0xFFFFFF) << 8) | 255)
+  }
+  let m = image.Image(30_000, 2, px, 8)
+  let back = image.decode(image.encode_png(m))
+  for i in 0..px.len() {
+    assert_eq(back.pixels[i], px[i])
+  }
+}
+
+// ================================================================ JPEG
+
+private fn cut_out(b: Bytes, from: Int, to: Int) -> Bytes {
+  b.slice(0, from) + b.slice(to, b.len())
+}
+
+// Where a marker's segment starts (at its 0xFF), going from one to the next.
+private fn marker(b: Bytes, kind: Int) -> Int {
+  var p = 2
+  while p + 4 < b.len() {
+    if b.byte(p + 1) == kind {
+      return p
+    }
+    p += 2 + b.uint16_be(p + 2)
+  }
+  -1
+}
+
+fn test_jpeg_segments_in_the_wrong_place() -> ! {
+  let good = small("1x1.jpg")
+  let frame = marker(good, 0xC0)
+  let scan = marker(good, 0xDA)
+  let end = good.len() - 2
+
+  assert_eq(why(hex("FFD8FFD9")), "jpeg: the pixels come before the image's size")
+  match jpeg.decode(hex("FFD8FFD9")) {
+    ok(_m) -> assert(false)
+    err(e) -> assert_eq(e.message, "jpeg: there is no picture in the file")
+  }
+  match jpeg.decode(cut_out(good, frame, frame + 2 + good.uint16_be(frame + 2))) {
+    ok(_m) -> assert(false)
+    err(e) -> assert_eq(e.message, "jpeg: the pixels come before the image's size")
+  }
+
+  let twice = good.slice(0, end) + good.slice(scan, good.len())
+  assert_eq(why(twice), "jpeg: there is a scan after the whole picture")
+  assert_eq(why(good.slice(0, scan) + hex("FFDD0003 00") + good.slice(scan, good.len())), "jpeg: the restart interval is damaged")
+  assert_eq(why(good.slice(0, 2) + hex("FFC0 0004 0801")), "jpeg: the frame header is cut short")
+  assert_eq(why(with_byte(good, frame + 13, 1)), "jpeg: two components have the same number")
+  assert_eq(why(with_byte(good, frame + 1, 0xC9)), "jpeg: this kind of JPEG (lossless or arithmetic coding, SOF9) isn't supported")
+  assert_eq(why(with_byte(good, frame + 11, 0x44)), "jpeg: a scan has too many blocks per MCU")
+
+  // Two codes of one bit and one more of two bits: there's no room.
+  let table = marker(good, 0xC4)
+  let over = hex("FFC4 0016 00 02010000000000000000000000000000 000102")
+  assert_eq(why(good.slice(0, table) + over + good.slice(table, good.len())), "jpeg: a Huffman table's codes aren't valid")
+}
+
+fn test_too_many_scans() -> ! {
+  // The first scan, a hundred times more.
+  let good = small("1x1-progressive.jpg")
+  let from = marker(good, 0xDA)
+  var to = from + 2
+  while good.byte(to) != 0xFF or good.byte(to + 1) == 0 {
+    to++
+  }
+  var data = good.slice(0, to)
+  for _i in 0..100 {
+    data = data + good.slice(from, to)
+  }
+  assert_eq(why(data + good.slice(to, good.len())), "jpeg: more than 100 scans")
+}
+
+fn test_filler_before_a_restart() -> ! {
+  // 0xFF may come any number of times before a marker.
+  let good = small("restart.jpg")
+  let at = restart_at(good)
+  let more = good.slice(0, at) + hex("FFFF") + good.slice(at, good.len())
+  let a = image.decode(good)
+  let b = image.decode(more)
+  for i in 0..a.pixels.len() {
+    assert_eq(a.pixels[i], b.pixels[i])
+  }
+}
+
+private fn restart_at(b: Bytes) -> Int {
+  var p = marker(b, 0xDA)
+  while b.uint16_be(p) != 0xFFD0 {
+    p++
+  }
+  p
+}
+
+// A zero after each 0xFF, which would be a marker.
+private fn stuffed(b: Bytes) -> Bytes {
+  var out: List[Int] = []
+  for i in 0..b.len() {
+    out.push(b.byte(i))
+    if b.byte(i) == 0xFF {
+      out.push(0)
+    }
+  }
+  png.bytes(out)
+}
+
+fn test_jpeg_codes_of_more_than_ten_bits() -> ! {
+  // Two grey blocks. The DC code of size 0 to 11 has 1 to 12 bits; the
+  // second block's change needs size 10, whose code has 11.
+  let head = "FFD8 FFDB 0043 00 {List.filled(64, "01").join("")}"
+  let dc = "FFC4 001F 00 01010101010101010101010100000000 000102030405060708090A0B"
+  let ac = "FFC4 0014 10 01000000000000000000000000000000 00"
+  let data = packed([0x7FE, 11, 1000, 10, 0, 1, 0x7FE, 11, 1023 - 1000, 10, 0, 1, 0x3F, 6], true)
+
+  let plain = head + "FFC0 000B 08 0008 0010 01 01 11 00" + dc + ac + "FFDA 0008 01 01 00 00 3F 00"
+  let m = image.decode(hex(plain) + stuffed(data) + hex("FFD9"))
+  assert_eq("{m.at(0, 0).r} {m.at(8, 0).r}", "253 128")
+
+  // The same as a progressive one, whose DC scan has no AC codes.
+  let dc_only = packed([0x7FE, 11, 1000, 10, 0x7FE, 11, 1023 - 1000, 10, 0x3F, 6], true)
+  let slow = head + "FFC2 000B 08 0008 0010 01 01 11 00" + dc + "FFDA 0008 01 01 00 00 00 00"
+  let p = image.decode(hex(slow) + stuffed(dc_only) + hex("FFD9"))
+  assert_eq("{p.at(0, 0).r} {p.at(8, 0).r}", "253 128")
+}
+
+fn test_four_inks() -> ! {
+  // Adobe's marker says how the inks are stored. The same numbers as
+  // plain inks (0), and without the marker, where 0 is no ink.
+  let data = small("ycck.jpg")
+  let at = marker(data, 0xEE)
+  let adobe = image.decode(with_byte(data, at + 15, 0))
+  let plain = image.decode(cut_out(data, at, at + 16))
+  let c = adobe.at(30, 20)
+  let d = plain.at(30, 20)
+  assert(c.r != d.r or c.g != d.g or c.b != d.b)
+  assert_eq(c.a + d.a, 510)
+
+  // And as it is, it's the picture it was made from.
+  let m = image.decode(data)
+  let from = image.decode(small("lossless.webp"))
+  for i in 0..m.pixels.len() {
+    let far = ((m.pixels[i] >> 16) & 255) - ((from.pixels[i] >> 16) & 255)
+    assert(far > -30 and far < 30)
+  }
+}
+
+// ================================================================ WebP
+
+private fn riff(chunks: Bytes) -> Bytes {
+  let n = chunks.len() + 4
+  "RIFF".to_bytes() + png.bytes([n & 255, (n >> 8) & 255, (n >> 16) & 255, n >> 24]) + "WEBP".to_bytes() + chunks
+}
+
+private fn part(kind: String, data: Bytes) -> Bytes {
+  let n = data.len()
+  let size = png.bytes([n & 255, (n >> 8) & 255, (n >> 16) & 255, n >> 24])
+  let odd = n & 1 == 1 ? png.bytes([0]) : "".to_bytes()
+  kind.to_bytes() + size + data + odd
+}
+
+// A lossless WebP of w x h: its header, then these bits.
+private fn lossless(w: Int, h: Int, pairs: List[Int]) -> Bytes {
+  riff(part("VP8L", packed(joined([[0x2F, 8, w - 1, 14, h - 1, 14, 0, 4], pairs]), false)))
+}
+
+fn test_lossless_webp_by_hand() -> ! {
+  // No transform, no cache, one group. Greens: 5 has the code 0 and
+  // "copy 2" the code 1, their lengths sent with 0 (one bit), 1 and 18
+  // (many zeros); the others are one symbol each, and the distance is
+  // number 3, a neighbour that falls before the start in a picture one
+  // pixel wide, and then means the pixel before.
+  let green = joined([[0, 1, 0, 4, 0, 3, 2, 3, 1, 3, 2, 3, 0, 1], [0, 5, 1, 2], [3, 2, 127, 7, 3, 2, 102, 7, 1, 2, 3, 2, 11, 7]])
+  let others = joined([[1, 1, 0, 1, 1, 1, 9, 8], [1, 1, 0, 1, 1, 1, 8, 8], [1, 1, 0, 1, 1, 1, 255, 8], [1, 1, 0, 1, 1, 1, 3, 8]])
+  let data = lossless(1, 3, joined([[0, 1, 0, 1, 0, 1], green, others, [0, 1, 1, 1]]))
+  let m = image.decode(data)
+  for y in 0..3 {
+    let c = m.at(0, y)
+    assert_eq("{c.r} {c.g} {c.b} {c.a}", "9 5 8 255")
+  }
+}
+
+fn test_lossless_webp_with_long_codes() -> ! {
+  // As above, but for the opacity and the distance: ten symbols, whose
+  // codes have 1, 2, 3... 8, 9 and 9 bits. Their lengths are sent as four
+  // bits each, the highest first.
+  let green = joined([[0, 1, 0, 4, 0, 3, 2, 3, 1, 3, 2, 3, 0, 1], [0, 5, 1, 2], [3, 2, 127, 7, 3, 2, 102, 7, 1, 2, 3, 2, 11, 7]])
+  let plain = [1, 1, 0, 1, 1, 1, 9, 8, 1, 1, 0, 1, 1, 1, 8, 8]
+  var long = [0, 1, 15, 4, 0, 6]
+  for i in 0..17 {
+    long.push(i == 6 ? 0 : 4)
+    long.push(3)
+  }
+  long = joined([long, [1, 1, 1, 3, 8, 4]])
+  for l in [1, 2, 3, 4, 5, 6, 7, 8, 9, 9] {
+    for k in 0..4 {
+      long.push((l >> (3 - k)) & 1)
+      long.push(1)
+    }
+  }
+
+  // Opacities 9, 0, 9, 8; then twice "copy 2" from four pixels back
+  // (number 8 and 7 more).
+  let pixels = [0, 1, 511, 9, 0, 1, 0, 1, 0, 1, 511, 9, 0, 1, 255, 9]
+  let copies = [1, 1, 255, 9, 7, 3, 1, 1, 255, 9, 7, 3]
+  let m = image.decode(lossless(8, 1, joined([[0, 1, 0, 1, 0, 1], green, plain, long, long, pixels, copies])))
+  var seen: List[String] = []
+  for x in 0..8 {
+    assert_eq("{m.at(x, 0).r} {m.at(x, 0).g} {m.at(x, 0).b}", "9 5 8")
+    seen.push("{m.at(x, 0).a}")
+  }
+  assert_eq(seen.join(" "), "9 0 9 8 9 0 9 8")
+}
+
+fn test_lossless_webp_cut_short() -> ! {
+  let short = "webp: the picture's data is cut short"
+
+  // In a transform: "subtract green", a prediction whose image is one
+  // pixel of plain codes, and the start of a third.
+  let codes = [1, 1, 0, 1, 0, 1, 0, 1]
+  let two = joined([[1, 1, 2, 2], [1, 1, 0, 2, 0, 3, 0, 1], codes, codes, codes, codes, codes])
+  assert_eq(why(lossless(4, 4, joined([two, [1, 1, 1, 1]]))), short)
+
+  // In the settings of the cache.
+  assert_eq(why(lossless(4, 4, [1, 1, 2, 2, 0, 1, 1, 1, 1, 3])), short)
+
+  // In the lengths of the codes.
+  assert_eq(why(lossless(4, 4, [0, 8])), "webp: a Huffman code isn't valid")
+}
+
+fn test_a_webp_with_a_flood_of_codes() -> ! {
+  // 700 KB that ask for 20,000 groups of codes with 256 entries for each
+  // colour: refused before they fill the memory.
+  let groups = 20_000
+  let w = 800
+  let h = 400
+
+  // Every length is 8: a code of one symbol, which takes no bits.
+  let eight = [0, 1, 8, 4, 0, 33, 1, 3]
+  let green = joined([eight, [1, 1, 3, 3, 254, 8]])
+  let color = joined([eight, [0, 1]])
+  let single = [1, 1, 0, 1, 0, 1, 0, 1]
+
+  // The groups' own image: red and green say which group a tile uses.
+  var pairs = joined([[0, 1, 0, 1, 1, 1, 0, 3, 0, 1], green, color, single, single, single])
+  for i in 0..(w / 4) * (h / 4) {
+    for byte in [i % groups & 255, i % groups >> 8] {
+      // Codes go from their highest bit.
+      for k in 0..8 {
+        pairs.push((byte >> (7 - k)) & 1)
+        pairs.push(1)
+      }
+    }
+  }
+  for _g in 0..groups {
+    for x in green {
+      pairs.push(x)
+    }
+    for _k in 0..3 {
+      for x in color {
+        pairs.push(x)
+      }
+    }
+    for x in single {
+      pairs.push(x)
+    }
+  }
+  assert_eq(why(lossless(w, h, pairs)), "webp: the picture has too many Huffman codes")
+}
+
+fn test_lossy_webp_cut_short() -> ! {
+  let short = "webp: the picture's data is cut short"
+  // One of libwebp's own test pictures, whose rows take turns in four
+  // partitions.
+  let data = fs.read_bytes("testdata/libwebp/small_31x13.webp")
+  let body = data.slice(20, 20 + data.uint32_le(16))
+  assert_eq(why(riff(part("VP8 ", body))), "read: 31 x 13")
+
+  // Just after the first partition: no room for the others' sizes.
+  let first = (body.byte(0) | (body.byte(1) << 8) | (body.byte(2) << 16)) >> 5
+  assert_eq(why(riff(part("VP8 ", body.slice(0, 10 + first)))), short)
+  assert_eq(why(riff(part("VP8 ", with_byte(body, 0, body.byte(0) | 8)))), "webp: an unknown version of VP8")
+}
+
+private fn three(n: Int) -> List[Int] {
+  [n & 255, (n >> 8) & 255, n >> 16]
+}
+
+private fn wide_header(flags: Int) -> Bytes {
+  part("VP8X", png.bytes(joined([[flags, 0, 0, 0], three(60), three(46)])))
+}
+
+fn test_webp_opacity() -> ! {
+  let data = small("lossy.webp")
+  let picture = data.slice(12, data.len())
+  let opaque = List.filled(61 * 47, 200)
+  let good = riff(wide_header(16) + part("ALPH", png.bytes(joined([[0], opaque]))) + picture)
+  assert_eq(image.decode(good).at(5, 5).a, 200)
+
+  let none_there = riff(wide_header(16) + part("ALPH", "".to_bytes()) + picture)
+  assert_eq(why(none_there), "webp: the opacity is missing")
+  let little = riff(wide_header(16) + part("ALPH", png.bytes([0, 1, 2])) + picture)
+  assert_eq(why(little), "webp: the opacity is cut short")
+}
+
+fn test_webp_animations_by_hand() -> ! {
+  let data = small("lossy.webp")
+  let picture = data.slice(12, data.len())
+  let anim = part("ANIM", png.bytes([0, 0, 0, 0, 2, 0]))
+  let place = joined([three(0), three(0), three(60), three(46), three(70)])
+
+  // The first frame leaves nothing behind: the next, clear, shows that.
+  let clear = part("ALPH", png.bytes(List.filled(61 * 47 + 1, 0)))
+  let one = part("ANMF", png.bytes(joined([place, [1]])) + picture)
+  let two = part("ANMF", png.bytes(joined([place, [0]])) + clear + picture)
+  let a = image.decode_all(riff(wide_header(2) + anim + one + two))
+  assert_eq(a.plays, 2)
+  assert_eq(a.frames[0].delay, 70)
+  assert_eq(a.frames[0].image.at(9, 9).a, 255)
+  assert_eq(a.frames[1].image.at(9, 9).a, 0)
+
+  assert_eq(why(riff(wide_header(2) + anim + part("ANMF", png.bytes(place)))), "webp: a frame is cut short")
+  assert_eq(why(riff(wide_header(2) + anim)), "webp: the animation has no frames")
+}

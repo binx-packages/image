@@ -1,0 +1,201 @@
+/*
+  Reading, against other programs: testdata/expected.txt and pngsuite.txt
+  hold what djpeg, dwebp, ImageMagick and Go give for each file.
+*/
+
+import fs
+import image
+
+private fn file(name: String) -> Bytes! {
+  fs.read_bytes("testdata/{name}")
+}
+
+// The pixels as one number; what can't be seen counts as 0.
+private fn sum(m: image.Image) -> String {
+  var h = 0
+  for p in m.pixels {
+    h = (h * 31 + (p & 255 == 0 ? 0 : p)) & 0xFFFFFFFFFFFF
+  }
+  "{m.width} {m.height} {h}"
+}
+
+private fn why(data: Bytes) -> String {
+  match image.decode(data) {
+    ok(m) -> "read: {m.width} x {m.height}"
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ whole files
+
+fn test_small_files_give_the_pixels_other_programs_give() -> ! {
+  var checked = 0
+  for line in fs.lines("testdata/expected.txt") {
+    let parts = line.split(" ")
+    let want = "{parts[1]} {parts[2]} {parts[3]}"
+    let names = parts[0].split("#")
+    let data = file(names[0])
+
+    // An animation's frame, or a single picture (as such, and as the
+    // first frame of an animation).
+    let all = image.decode_all(data)
+    let i = names.len() > 1 ? names[1].to_int() ?? 0 : 0
+    assert_eq("{parts[0]} {sum(all.frames[i].image)}", "{parts[0]} {want}")
+    if i == 0 {
+      assert_eq("{parts[0]} {sum(image.decode(data))}", "{parts[0]} {want}")
+      let info = image.info(data)
+      assert_eq("{info.width} {info.height}", "{parts[1]} {parts[2]}")
+    }
+    checked++
+  }
+  assert_eq(checked, 70)
+}
+
+fn test_the_whole_png_suite() -> ! {
+  var refused = 0
+  for line in fs.lines("testdata/pngsuite.txt") {
+    let cut = line.find(" ") ?? 0
+    let name = line.slice(0, cut)
+    let data = file("pngsuite/{name}")
+    let got = match image.decode(data) {
+      ok(m) -> sum(m)
+      err(_e) -> "refused"
+    }
+    if got == "refused" {
+      refused++
+    }
+    assert_eq("{name} {got}", line)
+  }
+  assert_eq(refused, 14)
+}
+
+fn test_animations_say_how_long_and_how_often() -> ! {
+  for kind in ["gif", "webp"] {
+    let a = image.decode_all(file("small/None.{kind}"))
+    assert_eq(a.frames.len(), 4)
+    assert_eq(a.frames[2].delay, 100)
+    assert_eq(a.plays, 3)
+  }
+  let still = image.decode_all(file("small/2x2.jpg"))
+  assert_eq(still.frames.len(), 1)
+  assert_eq(still.plays, 1)
+}
+
+// ================================================================ what a file is
+
+fn test_info_reads_only_the_start_of_a_file() -> ! {
+  let jpeg = image.info(file("small/2x2.jpg").slice(0, 200))
+  assert_eq("{jpeg.format} {jpeg.width} {jpeg.height} {jpeg.mime()}", "jpeg 61 47 image/jpeg")
+  let png = image.info(file("pngsuite/basn6a08.png").slice(0, 40))
+  assert_eq("{png.format} {png.width} {png.height} {png.mime()}", "png 32 32 image/png")
+  let gif = image.info(file("small/None.gif").slice(0, 13))
+  assert_eq("{gif.format} {gif.width} {gif.height}", "gif 61 47")
+  let webp = image.info(file("small/lossless.webp"))
+  assert_eq("{webp.format} {webp.width} {webp.height}", "webp 61 47")
+}
+
+fn test_formats_come_from_the_bytes() -> ! {
+  assert_eq(image.format(file("small/None.gif")) ?? "", "gif")
+  assert_eq(image.format("<svg></svg>".to_bytes()) ?? "unknown", "unknown")
+  assert_eq(image.format("".to_bytes()) ?? "unknown", "unknown")
+  assert_eq(why("%PDF-1.7 not a picture".to_bytes()), "image: not a PNG, JPEG, GIF or WebP file")
+}
+
+// ================================================================ settings
+
+fn test_limits_are_checked_before_decoding() -> ! {
+  let data = file("small/2x2.jpg")
+  match image.decode_with(data, image.Options(max_pixels: 61 * 47 - 1)) {
+    ok(_m) -> assert(false)
+    err(e) -> {
+      assert_eq(e.message, "image: 61 x 47 is too big: the limit is 2866 pixels")
+      assert_eq(e.fields["too_large"] ?? "", "yes")
+    }
+  }
+  assert_eq(image.decode_with(data, image.Options(max_pixels: 61 * 47)).width, 61)
+
+  match image.decode_with(data, image.Options(max_bytes: 100)) {
+    ok(_m) -> assert(false)
+    err(e) -> assert_eq(e.message, "image: the file has {data.len()} bytes; the limit is 100")
+  }
+
+  // An animation's frames count together.
+  for kind in ["gif", "webp"] {
+    match image.decode_all_with(file("small/None.{kind}"), image.Options(max_pixels: 3 * 61 * 47)) {
+      ok(_a) -> assert(false)
+      err(e) -> assert_eq(e.fields["too_large"] ?? "", "yes")
+    }
+    match image.decode_all_with(file("small/None.{kind}"), image.Options(max_frames: 3)) {
+      ok(_a) -> assert(false)
+      err(e) -> assert_eq(e.message, "{kind}: more than 3 frames")
+    }
+  }
+}
+
+fn test_deep_keeps_16_bits() -> ! {
+  let o = image.Options(deep: true)
+  // Each 16-bit file of the suite, in every colour type: its high bytes
+  // are the picture read the usual way.
+  for name in ["basn0g16", "basi0g16", "basn2c16", "basn4a16", "basn6a16", "tbbn2c16", "tbwn0g16"] {
+    let data = file("pngsuite/{name}.png")
+    let deep = image.decode_with(data, o)
+    let usual = image.decode(data)
+    assert_eq(deep.depth, 16)
+    assert_eq(usual.depth, 8)
+    assert_eq("{name} {sum(deep.to_8_bits())}", "{name} {sum(usual)}")
+  }
+  let deep = image.decode_with(file("pngsuite/basn2c16.png"), o)
+  let c = deep.at(1, 0)
+  assert_eq("{c.r} {c.g} {c.b} {c.a}", "63421 65535 0 65535")
+  assert_eq(image.decode_with(file("pngsuite/basn2c08.png"), o).depth, 8)
+}
+
+// ================================================================ EXIF
+
+// A JPEG with this orientation, in either byte order.
+private fn turned(jpeg: Bytes, o: Int, little: Bool) -> Bytes {
+  let tiff = if little {
+    [0x49, 0x49, 42, 0, 8, 0, 0, 0, 2, 0, 0x0F, 1, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, o, 0, 0, 0]
+  } else {
+    [0x4D, 0x4D, 0, 42, 0, 0, 0, 8, 0, 2, 1, 0x0F, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, o, 0, 0]
+  }
+  let head = Bytes.from_list([0xFF, 0xD8, 0xFF, 0xE1, 0, 8 + tiff.len(), 0x45, 0x78, 0x69, 0x66, 0, 0]) ?? jpeg
+  head + (Bytes.from_list(tiff) ?? jpeg) + jpeg.slice(2, jpeg.len())
+}
+
+fn test_photos_stand_as_the_camera_was_held() -> ! {
+  let jpeg = file("small/1x1.jpg")
+  let plain = image.decode(jpeg)
+  for o in 1..9 {
+    let data = turned(jpeg, o, o % 2 == 0)
+    let info = image.info(data)
+    assert_eq(info.orientation, o)
+    assert_eq(info.width, o > 4 ? 47 : 61)
+    let m = image.decode(data)
+    assert_eq("{m.width} {m.height}", "{info.width} {info.height}")
+    assert_eq(sum(m), sum(plain.oriented(o)))
+
+    // As stored, when asked.
+    let raw = image.Options(orient: false)
+    assert_eq(sum(image.decode_with(data, raw)), sum(plain))
+    assert_eq(image.info_with(data, raw).width, 61)
+  }
+}
+
+fn test_a_strange_orientation_is_upright() -> ! {
+  let jpeg = file("small/1x1.jpg")
+  assert_eq(image.info(turned(jpeg, 9, true)).orientation, 1)
+
+  // Cut short, without the tag, pointing outside, or not EXIF at all.
+  let good = turned(jpeg, 6, false)
+  let rest = jpeg.slice(2, jpeg.len())
+  for size in [10, 20, 30, 40] {
+    let head = Bytes.from_list([0xFF, 0xD8, 0xFF, 0xE1, 0, size]) ?? good
+    let data = head + good.slice(6, 4 + size) + rest
+    assert_eq(image.info(data).orientation, 1)
+  }
+  let none_there = good.slice(0, 20) + (Bytes.from_list([0, 0]) ?? good) + good.slice(22, good.len())
+  assert_eq(image.info(none_there).orientation, 1)
+  let far = good.slice(0, 16) + (Bytes.from_list([0, 0, 9, 0]) ?? good) + good.slice(20, good.len())
+  assert_eq(image.info(far).orientation, 1)
+}
