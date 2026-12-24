@@ -610,11 +610,12 @@ private fn taps(from: Int, to: Int, f: Filter) -> Taps {
       continue
     }
 
-    // Pixels past an edge count as the one at the edge.
-    let first = whole((center - reach).ceil())
-    let last = whole((center + reach).floor())
-    let lo = first < 0 ? 0 : min_int(first, from - 1)
-    let hi = last > from ? from : (last <= lo ? lo + 1 : last)
+    // The pixels whose middle (j + 0.5) is within reach. Those past an
+    // edge count as the one at the edge.
+    let first = whole((center - reach - 0.5).ceil())
+    let last = whole((center + reach - 0.5).floor())
+    let lo = first < 0 ? 0 : first
+    let hi = last >= from ? from : last + 1
     for k in 0..most {
       near[k] = 0.0
     }
@@ -800,6 +801,28 @@ fn encode_png(m: Image) -> Bytes! {
 fn encode_png_with(m: Image, level: Int) -> Bytes! {
   check_image(m)
   png.encode(m, level)
+}
+
+/*
+  The image as a JPEG file: small, but not exact. `quality` goes from 1
+  to 100; 85 is a good start for photos. JPEG has no opacity: what can be
+  seen through is laid on white (`flatten` first for another colour).
+  Fails with Invalid when `pixels` doesn't have width x height items, or
+  a side is over 65,535.
+*/
+fn encode_jpeg(m: Image, quality: Int) -> Bytes! {
+  encode_jpeg_with(m, quality, false)
+}
+
+// `encode_jpeg`, keeping the colours at full size (4:4:4) when
+// `full_color`: a bigger file, with sharper coloured text and edges.
+fn encode_jpeg_with(m: Image, quality: Int, full_color: Bool) -> Bytes! {
+  check_image(m)
+  if m.width > 65535 or m.height > 65535 {
+    return Invalid("image: a JPEG has at most 65535 pixels a side, not {m.width} x {m.height}")
+  }
+  let flat = m.is_opaque() ? m.to_8_bits() : m.flatten(rgb(255, 255, 255))
+  jpeg.encode(flat, quality, full_color)
 }
 
 private fn check_image(m: Image) -> ! {

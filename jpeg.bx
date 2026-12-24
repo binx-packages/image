@@ -1290,3 +1290,276 @@ private fn colors(f: Picture, samples: List[Int], kind: Int) -> List[Int] {
   }
   px
 }
+
+// ================================================================ writing
+
+// The standard's example tables (Annex K), which most encoders use: the
+// steps for brightness and colour in the file's order, then for each of
+// the four codes (DC and AC of brightness, DC and AC of colour) 16 counts
+// and the symbols.
+let STEPS = [16, 11, 12, 14, 12, 10, 16, 14, 13, 14, 18, 17, 16, 19, 24, 40, 26, 24, 22, 22, 24, 49, 35, 37, 29, 40, 58, 51, 61, 60, 57, 51, 56, 55, 64, 72, 92, 78, 64, 68, 87, 69, 55, 56, 80, 109, 81, 87, 95, 98, 103, 104, 103, 62, 77, 113, 121, 112, 100, 120, 92, 101, 103, 99, 17, 18, 18, 24, 21, 24, 47, 26, 26, 47, 99, 66, 56, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99]
+let CODES = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125, 1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8, 35, 66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40, 41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119, 0, 1, 2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97, 113, 19, 34, 50, 129, 8, 20, 66, 145, 161, 177, 193, 9, 35, 51, 82, 240, 21, 98, 114, 209, 10, 22, 36, 52, 225, 37, 241, 23, 24, 25, 26, 38, 39, 40, 41, 42, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227, 228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248, 249, 250]
+
+// The codes to write each symbol with: code << 8 | its length, for the
+// table whose 16 counts are at `at` in CODES.
+private fn write_codes(at: Int) -> List[Int] {
+  let codes = CODES
+  var out = List.filled(256, 0)
+  var code = 0
+  var k = at + 16
+  for l in 1..17 {
+    for _i in 0..codes[at + l - 1] {
+      out[codes[k]] = (code << 8) | l
+      code++
+      k++
+    }
+    code = code << 1
+  }
+  out
+}
+
+// Two bytes, the biggest first.
+private fn two(n: Int) -> List[Int] {
+  [n >> 8, n & 255]
+}
+
+private fn append(to: List[Int], more: List[Int]) -> List[Int] {
+  var out = to
+  for x in more {
+    out.push(x)
+  }
+  out
+}
+
+/*
+  An opaque image of depth 8 as a baseline JPEG; grey when all its pixels
+  are. The forward DCT is libjpeg's accurate integer one, like the way
+  back in `transform`.
+*/
+fn encode(m: image.Image, quality: Int, full_color: Bool) -> Bytes {
+  let width = m.width
+  let height = m.height
+  let px = m.pixels
+  let zigzag = ZIGZAG
+  var tint = 0
+  for i in 0..px.len() {
+    let p = px[i]
+    tint = tint | (((p >> 24) ^ (p >> 8)) & 255) | (((p >> 16) ^ (p >> 8)) & 255)
+  }
+  let parts = tint == 0 ? 1 : 3
+  let half = parts == 3 and not full_color
+  let size = half ? 16 : 8
+
+  // ---- the tables, for this quality
+  let q = quality < 1 ? 1 : (quality > 100 ? 100 : quality)
+  let scale = q < 50 ? 5000 / q : 200 - 2 * q
+  let given = STEPS
+  var steps = List.filled(128, 0)
+  for i in 0..128 {
+    let v = (given[i] * scale + 50) / 100
+    steps[i] = v < 1 ? 1 : (v > 255 ? 255 : v)
+  }
+
+  // ---- the headers
+  let counts = CODES
+  var codes: List[Int] = []
+  var at = 0
+  var head = [0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 0x4A, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]
+  for t in 0..(parts == 1 ? 1 : 2) {
+    head = append(head, [0xFF, 0xDB, 0, 67, t])
+    for i in 0..64 {
+      head.push(steps[64 * t + i])
+    }
+  }
+  head = append(head, [0xFF, 0xC0, 0, 8 + 3 * parts, 8])
+  head = append(append(head, two(height)), two(width))
+  head = append(head, [parts, 1, half ? 0x22 : 0x11, 0])
+  if parts == 3 {
+    head = append(head, [2, 0x11, 1, 3, 0x11, 1])
+  }
+  for t in 0..4 {
+    var n = 16
+    for i in 0..16 {
+      n += counts[at + i]
+    }
+    codes = append(codes, write_codes(at))
+    if t < 2 or parts == 3 {
+      head = append(append(head, [0xFF, 0xC4]), two(n + 3))
+      head.push(((t & 1) << 4) | (t >> 1))
+      for i in 0..n {
+        head.push(counts[at + i])
+      }
+    }
+    at += n
+  }
+  head = append(head, [0xFF, 0xDA, 0, 6 + 2 * parts, parts, 1, 0])
+  if parts == 3 {
+    head = append(head, [2, 0x11, 3, 0x11])
+  }
+  head = append(head, [0, 63, 0])
+  var pieces = [png.bytes(head)]
+
+  // ---- the pixels, a row of MCUs at a time
+  let across = (width + size - 1) / size
+  let blocks = parts == 1 ? 1 : (half ? 6 : 3)
+  var out = List.filled(across * blocks * 432 + 16, 0)
+  var ws = List.filled(64, 0)
+  var tile = List.filled(3 * 256, 0)
+  var before = List.filled(3, 0)
+  var buf = 0
+  var cnt = 0
+  var top = 0
+
+  while top < height {
+    var o = 0
+    for mx in 0..across {
+      // The MCU's samples; past the edges, the last pixel again.
+      for y in 0..size {
+        let row = (top + y < height ? top + y : height - 1) * width
+        for x in 0..size {
+          let i = mx * size + x
+          let p = px[row + (i < width ? i : width - 1)]
+          let r = (p >> 24) & 255
+          let g = (p >> 16) & 255
+          let b = (p >> 8) & 255
+          let k = y * size + x
+          tile[k] = (19595 * r + 38470 * g + 7471 * b + 32768) >> 16
+          tile[256 + k] = (-11059 * r - 21709 * g + 32768 * b + 8421375) >> 16
+          tile[512 + k] = (32768 * r - 27439 * g - 5329 * b + 8421375) >> 16
+        }
+      }
+
+      for n in 0..blocks {
+        let c = half ? (n < 4 ? 0 : n - 3) : n
+        let t = c == 0 ? 0 : 1
+        if half and c > 0 {
+          // The average of four, rounded down and up in turns.
+          for i in 0..64 {
+            let k = 256 * c + 32 * (i >> 3) + 2 * (i & 7)
+            ws[i] = ((tile[k] + tile[k + 1] + tile[k + 16] + tile[k + 17] + 1 + (i & 1)) >> 2) - 128
+          }
+        } else {
+          let from = 256 * c + (half ? 128 * (n >> 1) + 8 * (n & 1) : 0)
+          for i in 0..64 {
+            ws[i] = tile[from + size * (i >> 3) + (i & 7)] - 128
+          }
+        }
+
+        // ---- the DCT: along the rows, then down the columns
+        for turn in 0..2 {
+          let step = turn == 0 ? 1 : 8
+          let line = turn == 0 ? 8 : 1
+          let shift = turn == 0 ? 11 : 15
+          let round = 1 << (shift - 1)
+          for i in 0..8 {
+            let a = i * line
+            let d0 = ws[a]
+            let d1 = ws[a + step]
+            let d2 = ws[a + 2 * step]
+            let d3 = ws[a + 3 * step]
+            let d4 = ws[a + 4 * step]
+            let d5 = ws[a + 5 * step]
+            let d6 = ws[a + 6 * step]
+            let d7 = ws[a + 7 * step]
+            let s0 = d0 + d7 + d3 + d4
+            let s1 = d1 + d6 + d2 + d5
+            let s2 = d1 + d6 - d2 - d5
+            let s3 = d0 + d7 - d3 - d4
+            ws[a] = turn == 0 ? (s0 + s1) * 4 : (s0 + s1 + 2) >> 2
+            ws[a + 4 * step] = turn == 0 ? (s0 - s1) * 4 : (s0 - s1 + 2) >> 2
+            let e = (s2 + s3) * 4433 + round
+            ws[a + 2 * step] = (e + s3 * 6270) >> shift
+            ws[a + 6 * step] = (e - s2 * 15137) >> shift
+
+            let t4 = d3 - d4
+            let t5 = d2 - d5
+            let t6 = d1 - d6
+            let t7 = d0 - d7
+            let z5 = (t4 + t5 + t6 + t7) * 9633 + round
+            let z1 = -(t4 + t7) * 7373
+            let z2 = -(t5 + t6) * 20995
+            let z3 = z5 - (t4 + t6) * 16069
+            let z4 = z5 - (t5 + t7) * 3196
+            ws[a + 7 * step] = (t4 * 2446 + z1 + z3) >> shift
+            ws[a + 5 * step] = (t5 * 16819 + z2 + z4) >> shift
+            ws[a + 3 * step] = (t6 * 25172 + z2 + z3) >> shift
+            ws[a + step] = (t7 * 12299 + z1 + z4) >> shift
+          }
+        }
+
+        // ---- rounded to the steps, then written: zeros counted, then a
+        // code for the count and the number's size, then the number
+        var zeros = 0
+        for i in 0..64 {
+          let step = 8 * steps[64 * t + i]
+          let w = ws[zigzag[i]]
+          var v = w < 0 ? -((-w + step / 2) / step) : (w + step / 2) / step
+          var table = 512 * t + 256
+          if i == 0 {
+            table = 512 * t
+            let dc = v
+            v -= before[c]
+            before[c] = dc
+          } else if v == 0 {
+            zeros++
+            if i < 63 {
+              continue
+            }
+          }
+
+          // The end of the block, when only zeros are left.
+          let ended = i > 0 and v == 0
+          if ended {
+            zeros = 0
+          }
+          while zeros > 15 {
+            let e = codes[table + 0xF0]
+            buf = (buf << (e & 255)) | (e >> 8)
+            cnt += e & 255
+            zeros -= 16
+            while cnt >= 8 {
+              cnt -= 8
+              let b = (buf >> cnt) & 255
+              out[o] = b
+              o += b == 255 ? 2 : 1
+            }
+          }
+          let a = v < 0 ? -v : v
+          var bits = 0
+          while a >> bits > 0 {
+            bits++
+          }
+          let e = codes[table + 16 * zeros + bits]
+          buf = (buf << (e & 255)) | (e >> 8)
+          buf = (buf << bits) | (v < 0 ? v + (1 << bits) - 1 : v)
+          cnt += (e & 255) + bits
+          zeros = 0
+          while cnt >= 8 {
+            cnt -= 8
+            let b = (buf >> cnt) & 255
+            out[o] = b
+            o += b == 255 ? 2 : 1
+          }
+          buf = buf & 255
+        }
+      }
+    }
+
+    top += size
+    if top >= height {
+      // The last byte is filled with ones.
+      if cnt > 0 {
+        out[o] = ((buf << (8 - cnt)) | ((1 << (8 - cnt)) - 1)) & 255
+        o += out[o] == 255 ? 2 : 1
+      }
+      out[o] = 0xFF
+      out[o + 1] = 0xD9
+      o += 2
+    }
+    pieces.push(png.bytes(out).slice(0, o))
+    for i in 0..o {
+      out[i] = 0
+    }
+  }
+  png.join(pieces)
+}
