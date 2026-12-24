@@ -82,23 +82,23 @@ fn test_each_reader_refuses_other_files() -> ! {
   var said: List[String] = []
   png.header(other) catch e {
     said.push(e.message)
-    png.Header(0, 0, 0, 0, false)
+    let _ = png.Header(0, 0, 0, 0, false)
   }
   jpeg.header(other) catch e {
     said.push(e.message)
-    jpeg.Header(0, 0, 0, false, 0)
+    let _ = jpeg.Header(0, 0, 0, false, 0)
   }
   jpeg.decode(other) catch e {
     said.push(e.message)
-    image.filled(1, 1, image.rgb(0, 0, 0))
+    let _ = image.filled(1, 1, image.rgb(0, 0, 0))
   }
   gif.header(other) catch e {
     said.push(e.message)
-    gif.Header(0, 0)
+    let _ = gif.Header(0, 0)
   }
   webp.header(other) catch e {
     said.push(e.message)
-    webp.Header(0, 0, 0, 0, 0)
+    let _ = webp.Header(0, 0, 0, 0, 0)
   }
   let want = "png: not a PNG file|jpeg: not a JPEG file|jpeg: not a JPEG file|gif: not a GIF file|webp: not a WebP file"
   assert_eq(said.join("|"), want)
@@ -112,7 +112,7 @@ fn test_parts_left_out_have_a_usual_value() {
 
 // test-panic: image: there is no pixel at 3, 0 in an image of 3 x 2
 fn test_a_pixel_outside() {
-  image.filled(3, 2, image.rgb(1, 2, 3)).at(3, 0)
+  let _ = image.filled(3, 2, image.rgb(1, 2, 3)).at(3, 0)
 }
 
 // ================================================================ GIF

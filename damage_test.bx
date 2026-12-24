@@ -89,7 +89,7 @@ private fn attack(names: List[String], rounds: Int) -> ! {
     let step = good.len() / 60 + 1
     var n = 0
     while n < good.len() {
-      survives(good.slice(0, n))
+      let _ = survives(good.slice(0, n))
       n += step
     }
   }
