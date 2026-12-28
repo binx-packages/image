@@ -1,7 +1,7 @@
 /*
   libwebp's own test pictures: 131 files, lossy, lossless and with
   opacity, each decoded to exactly the pixels `dwebp -nodither` gives
-  (testdata/webp-vectors.txt). testdata/fetch-webp-vectors.sh downloads
+  (tests/data/webp-vectors.txt). tests/data/fetch-webp-vectors.sh downloads
   them; without them this test says so and passes.
 */
 
@@ -17,14 +17,14 @@ private fn sum(m: image.Image) -> String {
 }
 
 fn test_libwebps_test_pictures() -> ! {
-  if not fs.is_dir("testdata/webp-vectors") {
-    print("skipped: run testdata/fetch-webp-vectors.sh first")
+  if not fs.is_dir("tests/data/webp-vectors") {
+    print("skipped: run tests/data/fetch-webp-vectors.sh first")
     return
   }
   var checked = 0
-  for line in fs.lines("testdata/webp-vectors.txt") {
+  for line in fs.lines("tests/data/webp-vectors.txt") {
     let name = line.slice(0, line.find(" ") ?? 0)
-    let m = image.decode(fs.read_bytes("testdata/webp-vectors/{name}"))
+    let m = image.decode(fs.read_bytes("tests/data/webp-vectors/{name}"))
     assert_eq("{name} {sum(m)}", line)
     checked++
   }

@@ -1,4 +1,4 @@
-testdata/webp-vectors/
-testdata/tmp/
+tests/data/webp-vectors/
+tests/data/tmp/
 bench/data/
 .DS_Store

@@ -97,17 +97,17 @@ private fn attack(names: List[String], rounds: Int) -> ! {
 }
 
 fn test_damaged_jpegs() -> ! {
-  attack(files("testdata/small", ".jpg"), 300)
+  attack(files("tests/data/small", ".jpg"), 300)
 }
 
 fn test_damaged_gifs() -> ! {
-  attack(files("testdata/small", ".gif"), 300)
+  attack(files("tests/data/small", ".gif"), 300)
 }
 
 fn test_damaged_webps() -> ! {
-  attack(files("testdata/small", ".webp"), 300)
+  attack(files("tests/data/small", ".webp"), 300)
 }
 
 fn test_damaged_pngs() -> ! {
-  attack(files("testdata/pngsuite", ".png"), 40)
+  attack(files("tests/data/pngsuite", ".png"), 40)
 }

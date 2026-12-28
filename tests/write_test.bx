@@ -4,7 +4,7 @@ import fs
 import image
 
 private fn small(name: String) -> image.Image! {
-  image.decode(fs.read_bytes("testdata/small/{name}"))
+  image.decode(fs.read_bytes("tests/data/small/{name}"))
 }
 
 private fn same(a: image.Image, b: image.Image) -> Bool {
@@ -80,7 +80,7 @@ fn test_grey_with_opacity() -> ! {
 
 fn test_16_bit_pngs() -> ! {
   for name in ["basn0g16", "basn2c16", "basn4a16", "basn6a16"] {
-    let m = image.decode_with(fs.read_bytes("testdata/pngsuite/{name}.png"), image.Options(deep: true))
+    let m = image.decode_with(fs.read_bytes("tests/data/pngsuite/{name}.png"), image.Options(deep: true))
     assert_eq("{name} {kind(m)}", "{name} {name.slice(4, 5)}/16")
   }
 }
@@ -150,7 +150,7 @@ fn test_jpeg_is_close_to_the_original() -> ! {
 
 fn test_jpegs_give_the_pixels_libjpeg_would() -> ! {
   // The same picture written by cjpeg at the same settings decodes to the
-  // very same pixels (testdata/small/1x1.jpg and 2x2.jpg are cjpeg's).
+  // very same pixels (tests/data/small/1x1.jpg and 2x2.jpg are cjpeg's).
   let m = small("lossless.webp")
   assert(same(image.decode(image.encode_jpeg_with(m, 80, true)), small("1x1.jpg")))
   assert(same(image.decode(image.encode_jpeg(m, 80)), small("2x2.jpg")))

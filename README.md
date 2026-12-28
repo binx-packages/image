@@ -223,7 +223,7 @@ A problem of this kind goes to the [private form](https://github.com/binx-packag
 | PNG written | read back, and by Go | identical |
 | JPEG written | `cjpeg` at the same settings | the same pixels once read |
 
-`testdata/make.sh` makes the pictures and the expected numbers again.
+`tests/data/make.sh` makes the pictures and the expected numbers again.
 
 ## Licence
 

@@ -1,5 +1,5 @@
 /*
-  Reading, against other programs: testdata/expected.txt and pngsuite.txt
+  Reading, against other programs: tests/data/expected.txt and pngsuite.txt
   hold what djpeg, dwebp, ImageMagick and Go give for each file.
 */
 
@@ -7,7 +7,7 @@ import fs
 import image
 
 private fn file(name: String) -> Bytes! {
-  fs.read_bytes("testdata/{name}")
+  fs.read_bytes("tests/data/{name}")
 }
 
 // The pixels as one number; what can't be seen counts as 0.
@@ -30,7 +30,7 @@ private fn why(data: Bytes) -> String {
 
 fn test_small_files_give_the_pixels_other_programs_give() -> ! {
   var checked = 0
-  for line in fs.lines("testdata/expected.txt") {
+  for line in fs.lines("tests/data/expected.txt") {
     let parts = line.split(" ")
     let want = "{parts[1]} {parts[2]} {parts[3]}"
     let names = parts[0].split("#")
@@ -53,7 +53,7 @@ fn test_small_files_give_the_pixels_other_programs_give() -> ! {
 
 fn test_the_whole_png_suite() -> ! {
   var refused = 0
-  for line in fs.lines("testdata/pngsuite.txt") {
+  for line in fs.lines("tests/data/pngsuite.txt") {
     let cut = line.find(" ") ?? 0
     let name = line.slice(0, cut)
     let data = file("pngsuite/{name}")

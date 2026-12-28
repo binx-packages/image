@@ -19,7 +19,7 @@ private fn why(data: Bytes) -> String {
 }
 
 private fn small(name: String) -> Bytes! {
-  fs.read_bytes("testdata/small/{name}")
+  fs.read_bytes("tests/data/small/{name}")
 }
 
 // "FF D8" as bytes; spaces don't matter.
@@ -475,7 +475,7 @@ fn test_lossy_webp_cut_short() -> ! {
   let short = "webp: the picture's data is cut short"
   // One of libwebp's own test pictures, whose rows take turns in four
   // partitions.
-  let data = fs.read_bytes("testdata/libwebp/small_31x13.webp")
+  let data = fs.read_bytes("tests/data/libwebp/small_31x13.webp")
   let body = data.slice(20, 20 + data.uint32_le(16))
   assert_eq(why(riff(part("VP8 ", body))), "read: 31 x 13")
 

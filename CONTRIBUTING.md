@@ -8,7 +8,7 @@ Questions and open-ended ideas go to the [discussions board](https://github.com/
 
 ## Pull requests
 
-Every change comes with a test, and `./test.sh` passes: it runs the tests and requires every line of the package to run. What reading a file must give comes from another program, never from this package: `testdata/make.sh` makes the test pictures and writes down the pixels djpeg, dwebp and ImageMagick give. Format with `binx fmt`, and say what changed in the README. A change that should be faster comes with `binx bench` before and after (`bench/make.sh` makes the pictures).
+Every change comes with a test, and `./test.sh` passes: it runs the tests and requires every line of the package to run. What reading a file must give comes from another program, never from this package: `tests/data/make.sh` makes the test pictures and writes down the pixels djpeg, dwebp and ImageMagick give. Format with `binx fmt`, and say what changed in the README. A change that should be faster comes with `binx bench` before and after (`bench/make.sh` makes the pictures).
 
 For anything bigger than a fix, open an issue first. One pull request per change.
 
