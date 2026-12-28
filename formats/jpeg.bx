@@ -18,7 +18,7 @@
 */
 
 import image
-import png
+import formats.png
 
 // ================================================================ headers
 

@@ -10,7 +10,7 @@
   turned into the package's 0xRRGGBBAA at the end.
 */
 
-import png
+import formats.png
 
 type Header {
   width: Int

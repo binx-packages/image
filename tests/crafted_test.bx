@@ -5,11 +5,11 @@
 */
 
 import fs
-import gif
+import formats.gif
 import image
-import jpeg
-import png
-import webp
+import formats.jpeg
+import formats.png
+import formats.webp
 
 private fn why(data: Bytes) -> String {
   match image.decode_all(data) {

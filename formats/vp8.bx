@@ -9,7 +9,7 @@
   the row above. The rows that are final leave the window as pixels.
 */
 
-import png
+import formats.png
 
 type Header {
   width: Int

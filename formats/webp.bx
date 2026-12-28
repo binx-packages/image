@@ -1,15 +1,15 @@
 /*
   webp: the WebP container (RFC 9649): one picture, lossy or lossless,
   with or without opacity, or an animation. The pixels themselves are
-  read by vp8.bx and vp8l.bx.
+  read by formats/vp8.bx and formats/vp8l.bx.
 
   Colour profiles, EXIF and XMP are passed over, as libwebp's own
   decoder does.
 */
 
 import image
-import vp8
-import vp8l
+import formats.vp8
+import formats.vp8l
 
 let VP8_ = 0x56503820
 let VP8L = 0x5650384C

@@ -16,19 +16,19 @@
     resizing ........ resize, fit, fill and their filters
     writing ......... encode_png, encode_jpeg
 
-  Each format has its own file: png.bx, gif.bx, jpeg.bx, webp.bx (the
-  container), vp8.bx (lossy WebP) and vp8l.bx (lossless WebP).
+  Each format has its own file: formats/png.bx, formats/gif.bx, formats/jpeg.bx, formats/webp.bx (the
+  container), formats/vp8.bx (lossy WebP) and formats/vp8l.bx (lossless WebP).
 
   Reading never trusts its input: a damaged file fails with Invalid, and
   the size in its header is checked against the limits before any memory
   is taken for it.
 */
 
-import gif
-import jpeg
+import formats.gif
+import formats.jpeg
 import math
-import png
-import webp
+import formats.png
+import formats.webp
 
 // ================================================================ settings
 
