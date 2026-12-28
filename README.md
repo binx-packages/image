@@ -48,7 +48,8 @@ What it does, in short:
 | `decode_with(data, options) -> Image!` | The same, with your settings. |
 | `decode_all(data) -> Animation!` | Every frame ([Animations](#animations)). |
 | `info(data) -> Info!` | Format and size from the header, without unpacking. |
-| `format(data) -> String?` | `"png"`, `"jpeg"`, `"gif"`, `"webp"` or none, from the first bytes. |
+| `format(data) -> Format?` | `image.Png`, `image.Jpeg`, `image.Gif`, `image.Webp` or none, from the first bytes. |
+| `too_large(e) -> Bool` | Whether an error comes from a limit ([Checking an upload](#checking-an-upload)). |
 
 The format comes from the bytes, never from the file's name.
 
@@ -70,16 +71,18 @@ A picture takes 8 bytes of memory per pixel, and reading one up to three times t
 
 ```
 let info = image.info(upload)
-print("{info.format} {info.width} x {info.height} {info.mime()}")   // webp 183 x 141 image/webp
+print("{info.format.text()} {info.width} x {info.height} {info.mime()}")   // webp 183 x 141 image/webp
 ```
 
-An error that comes from a limit has a field that says so, to answer 413 rather than 400:
+`info.format` is one of `image.Png`, `image.Jpeg`, `image.Gif` and `image.Webp`, so a `match` on it covers them all. Each has a `text()` (`"png"`) and a `mime()` (`"image/png"`).
+
+`too_large` says whether an error comes from a limit, to answer 413 rather than 400:
 
 ```
 let o = image.Options(max_bytes: 200_000, max_pixels: 2000 * 2000)
 let logo = image.decode_with(upload, o) catch e {
   // e.message: "image: 6000 x 4000 is too big: the limit is 4000000 pixels"
-  let status = (e.fields["too_large"] ?? "") == "yes" ? 413 : 400
+  let status = image.too_large(e) ? 413 : 400
   ...
 }
 ```

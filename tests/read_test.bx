@@ -85,19 +85,19 @@ fn test_animations_say_how_long_and_how_often() -> ! {
 
 fn test_info_reads_only_the_start_of_a_file() -> ! {
   let jpeg = image.info(file("small/2x2.jpg").slice(0, 200))
-  assert_eq("{jpeg.format} {jpeg.width} {jpeg.height} {jpeg.mime()}", "jpeg 61 47 image/jpeg")
+  assert_eq("{jpeg.format.text()} {jpeg.width} {jpeg.height} {jpeg.mime()}", "jpeg 61 47 image/jpeg")
   let png = image.info(file("pngsuite/basn6a08.png").slice(0, 40))
-  assert_eq("{png.format} {png.width} {png.height} {png.mime()}", "png 32 32 image/png")
+  assert_eq("{png.format.text()} {png.width} {png.height} {png.mime()}", "png 32 32 image/png")
   let gif = image.info(file("small/None.gif").slice(0, 13))
-  assert_eq("{gif.format} {gif.width} {gif.height}", "gif 61 47")
+  assert_eq("{gif.format.text()} {gif.width} {gif.height}", "gif 61 47")
   let webp = image.info(file("small/lossless.webp"))
-  assert_eq("{webp.format} {webp.width} {webp.height}", "webp 61 47")
+  assert_eq("{webp.format.text()} {webp.width} {webp.height}", "webp 61 47")
 }
 
 fn test_formats_come_from_the_bytes() -> ! {
-  assert_eq(image.format(file("small/None.gif")) ?? "", "gif")
-  assert_eq(image.format("<svg></svg>".to_bytes()) ?? "unknown", "unknown")
-  assert_eq(image.format("".to_bytes()) ?? "unknown", "unknown")
+  assert_eq(image.format(file("small/None.gif")), image.Gif)
+  assert_eq(image.format("<svg></svg>".to_bytes()), none)
+  assert_eq(image.format("".to_bytes()), none)
   assert_eq(why("%PDF-1.7 not a picture".to_bytes()), "image: not a PNG, JPEG, GIF or WebP file")
 }
 
@@ -109,21 +109,30 @@ fn test_limits_are_checked_before_decoding() -> ! {
     ok(_m) -> assert(false)
     err(e) -> {
       assert_eq(e.message, "image: 61 x 47 is too big: the limit is 2866 pixels")
-      assert_eq(e.fields["too_large"] ?? "", "yes")
+      assert(image.too_large(e), e.message)
     }
   }
   assert_eq(image.decode_with(data, image.Options(max_pixels: 61 * 47)).width, 61)
 
   match image.decode_with(data, image.Options(max_bytes: 100)) {
     ok(_m) -> assert(false)
-    err(e) -> assert_eq(e.message, "image: the file has {data.len()} bytes; the limit is 100")
+    err(e) -> {
+      assert_eq(e.message, "image: the file has {data.len()} bytes; the limit is 100")
+      assert(image.too_large(e), e.message)
+    }
+  }
+
+  // Damaged isn't too large.
+  match image.decode("not a picture".to_bytes()) {
+    ok(_m) -> assert(false)
+    err(e) -> assert(not image.too_large(e), e.message)
   }
 
   // An animation's frames count together.
   for kind in ["gif", "webp"] {
     match image.decode_all_with(file("small/None.{kind}"), image.Options(max_pixels: 3 * 61 * 47)) {
       ok(_a) -> assert(false)
-      err(e) -> assert_eq(e.fields["too_large"] ?? "", "yes")
+      err(e) -> assert(image.too_large(e), e.message)
     }
     match image.decode_all_with(file("small/None.{kind}"), image.Options(max_frames: 3)) {
       ok(_a) -> assert(false)

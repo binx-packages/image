@@ -105,7 +105,7 @@ fn test_each_reader_refuses_other_files() -> ! {
 }
 
 fn test_parts_left_out_have_a_usual_value() {
-  assert_eq(image.Info(format: "png", width: 1, height: 2).orientation, 1)
+  assert_eq(image.Info(format: image.Png, width: 1, height: 2).orientation, 1)
   assert_eq(image.Color(r: 1, g: 2, b: 3).a, 255)
   assert_eq(image.Image(width: 1, height: 1, pixels: [0]).depth, 8)
 }

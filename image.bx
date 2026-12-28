@@ -9,7 +9,7 @@
   Contents
 
     settings ........ Options: the limits on hostile files
-    what a file is .. info, format
+    what a file is .. info, format, too_large
     reading ......... decode, decode_all
     images .......... Image, its pixels, colours
     changing ........ crop, turn, flip, flatten, draw
@@ -60,10 +60,22 @@ type Options {
 
 // ================================================================ what a file is
 
+// The formats read here; PNG and JPEG are written too.
+enum Format {
+  Png = "png"
+  Jpeg = "jpeg"
+  Gif = "gif"
+  Webp = "webp"
+
+  // The type for a Content-Type header: "image/png".
+  fn mime(self) -> String {
+    "image/{self.text()}"
+  }
+}
+
 // What a file's header says.
 type Info {
-  // "png", "jpeg", "gif" or "webp".
-  format: String
+  format: Format
   width: Int
   height: Int
 
@@ -72,26 +84,32 @@ type Info {
 
   // The type for a Content-Type header: "image/png".
   fn mime(self) -> String {
-    "image/{self.format}"
+    self.format.mime()
   }
 }
 
-// The format, from the first bytes, whatever the file is called: "png",
-// "jpeg", "gif" or "webp"; none for anything else.
-fn format(data: Bytes) -> String? {
+// The format, from the first bytes, whatever the file is called; none for
+// anything else.
+fn format(data: Bytes) -> Format? {
   if png.is_png(data) {
-    return "png"
+    return Png
   }
   if jpeg.is_jpeg(data) {
-    return "jpeg"
+    return Jpeg
   }
   if gif.is_gif(data) {
-    return "gif"
+    return Gif
   }
   if webp.is_webp(data) {
-    return "webp"
+    return Webp
   }
   none
+}
+
+// Whether a file was refused for a limit of `Options`, not for being
+// damaged: the difference between answering 413 and 400.
+fn too_large(e: Error) -> Bool {
+  (e.fields["too_large"] ?? "") == "yes"
 }
 
 // The format and size, without decoding: a few microseconds however big
@@ -102,25 +120,28 @@ fn info(data: Bytes) -> Info! {
 }
 
 fn info_with(data: Bytes, o: Options) -> Info! {
-  match format(data) ?? "" {
-    "png" -> {
+  let kind = match format(data) {
+    some(f) -> f
+    none -> return Invalid("image: not a PNG, JPEG, GIF or WebP file")
+  }
+  match kind {
+    Png -> {
       let h = png.header(data)
-      Info("png", h.width, h.height, 1)
+      Info(Png, h.width, h.height, 1)
     }
-    "jpeg" -> {
+    Jpeg -> {
       let h = jpeg.header(data)
       let turned = o.orient and h.orientation > 4
-      Info("jpeg", turned ? h.height : h.width, turned ? h.width : h.height, h.orientation)
+      Info(Jpeg, turned ? h.height : h.width, turned ? h.width : h.height, h.orientation)
     }
-    "gif" -> {
+    Gif -> {
       let h = gif.header(data)
-      Info("gif", h.width, h.height, 1)
+      Info(Gif, h.width, h.height, 1)
     }
-    "webp" -> {
+    Webp -> {
       let h = webp.header(data)
-      Info("webp", h.width, h.height, 1)
+      Info(Webp, h.width, h.height, 1)
     }
-    _ -> Invalid("image: not a PNG, JPEG, GIF or WebP file")
   }
 }
 
@@ -137,13 +158,13 @@ fn decode(data: Bytes) -> Image! {
 fn decode_with(data: Bytes, o: Options) -> Image! {
   let i = checked(data, o)
   match i.format {
-    "png" -> png.decode(data, o.deep)
-    "jpeg" -> {
+    Png -> png.decode(data, o.deep)
+    Jpeg -> {
       let m = jpeg.decode(data)
       o.orient ? m.oriented(i.orientation) : m
     }
-    "gif" -> gif.decode(data, o, true).frames[0].image
-    _ -> webp.decode(data, o, true).frames[0].image
+    Gif -> gif.decode(data, o, true).frames[0].image
+    Webp -> webp.decode(data, o, true).frames[0].image
   }
 }
 
@@ -170,9 +191,9 @@ fn decode_all(data: Bytes) -> Animation! {
 fn decode_all_with(data: Bytes, o: Options) -> Animation! {
   let i = checked(data, o)
   match i.format {
-    "gif" -> gif.decode(data, o, false)
-    "webp" -> webp.decode(data, o, false)
-    _ -> {
+    Gif -> gif.decode(data, o, false)
+    Webp -> webp.decode(data, o, false)
+    Png, Jpeg -> {
       let m = decode_with(data, o)
       Animation([Frame(m, 0)], 1)
     }
